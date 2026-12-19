@@ -1,0 +1,38 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+backend/pip.log
+
+# node
+node_modules/
+frontend/dist/
+frontend/npm.log
+
+# runtime data (keep folders and the calendar)
+data/*.sqlite3*
+data/*.sqlite*
+data/checkpoints/
+data/exports/*
+!data/exports/.gitkeep
+data/historical/*
+!data/historical/.gitkeep
+!data/historical/README.md
+data/news/*
+!data/news/.gitkeep
+data/tmp/
+*.log
+
+# frontend is a separate repository (ai_algo_trading_platform_frontend), cloned into ./frontend
+/frontend/
+
+# e2e / local runs
+data/e2e/
+data/secrets/

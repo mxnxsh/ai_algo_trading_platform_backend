@@ -1,0 +1,4 @@
+# Optional: enables FinBERT (ProsusAI/finbert) financial sentiment.
+# Large download (~2 GB with torch). Without these, the lexicon fallback is used and labelled as such.
+transformers>=4.44
+torch>=2.3
