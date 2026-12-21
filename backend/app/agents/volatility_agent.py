@@ -6,7 +6,6 @@ import pandas as pd
 from app.agents.context import AgentContext
 from app.agents.schemas import EvaluationRequest, VolatilityLiquidityOutput
 
-REFERENCE_TURNOVER_1M = 1_000_000.0  # Rs per minute considered fully liquid for our order sizes
 
 
 def analyze_volatility(req: EvaluationRequest, ctx: AgentContext) -> VolatilityLiquidityOutput:
@@ -37,14 +36,15 @@ def analyze_volatility(req: EvaluationRequest, ctx: AgentContext) -> VolatilityL
     avg_vol = float(win["volume"].mean()) if len(win) else 0.0
     turnover = float((win["volume"] * win["close"]).mean()) if len(win) else 0.0
     out.avg_volume_1m, out.avg_turnover_1m = round(avg_vol, 1), round(turnover, 1)
-    out.liquidity_score = round(min(1.0, turnover / REFERENCE_TURNOVER_1M), 3)
-    if out.liquidity_score < 0.2:
+    ref = max(pol.min_avg_turnover_1m, 1.0) * 5  # score 1.0 at 5x the configured minimum
+    out.liquidity_score = round(min(1.0, turnover / ref), 3)
+    if turnover < pol.min_avg_turnover_1m:
         reasons.append("LOW_LIQUIDITY")
     rel = r.get("rel_volume")
     out.relative_volume = None if pd.isna(rel) else round(float(rel), 3)
     if out.relative_volume is not None and out.relative_volume > pol.max_relative_volume:
         reasons.append("ABNORMAL_VOLUME_SPIKE")
-    atr_v = r.get("atr14")
+    atr_v = r.get("atr")
     if not pd.isna(atr_v) and atr_v > 0:
         move = abs(float(r["close"]) - float(r["open"])) / float(atr_v)
         if move > pol.max_bar_move_atr:

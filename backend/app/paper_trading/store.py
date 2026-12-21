@@ -33,6 +33,7 @@ class BrokerStore:
         self.bus = bus
         self.on_trade_closed = on_trade_closed
         self.broker: PaperBroker | None = None
+        self.snapshot_version: int | None = None
         self._stock_ids: dict[str, int] = {}
 
     def _stock_id(self, s, symbol: str) -> int:
@@ -107,7 +108,8 @@ class BrokerStore:
                            stop_loss=p.stop_loss, target_price=p.target_price, opened_at=as_db(p.opened_at),
                            strategy_code=p.meta.get("strategy_code", self.strategy_code),
                            strategy_version=p.meta.get("strategy_version", self.strategy_version),
-                           data_source=self.data_source, signal_id=self._signal_id(s, p.signal_key))
+                           data_source=self.data_source, signal_id=self._signal_id(s, p.signal_key),
+                           config_snapshot_version=p.meta.get("config_snapshot_version", self.snapshot_version))
             s.add(row)
         row.status, row.quantity, row.open_quantity = p.status, p.quantity, p.open_quantity
         row.avg_entry_price, row.avg_exit_price = p.avg_entry_price, p.avg_exit_price
@@ -132,6 +134,7 @@ class BrokerStore:
                         holding_seconds=(p.closed_at - p.opened_at).total_seconds(),
                         strategy_code=row.strategy_code, strategy_version=row.strategy_version,
                         market_regime=p.meta.get("market_regime"), data_source=self.data_source,
+                        config_snapshot_version=row.config_snapshot_version,
                         explanation={"run_id": p.meta.get("run_id"), "signal_key": p.signal_key,
                                      "features": p.meta.get("features")}))
             if p.signal_key:

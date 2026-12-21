@@ -26,6 +26,7 @@ class PaperAgentContext(FrameContext):
         self.gateway = gateway
         self.waits: dict[str, tuple] = {}
         self.latest_runs: dict[str, dict] = {}
+        self.snapshot_version: int | None = None
         self._t0: dict[str, float] = {}
 
     # ---------------- dedupe (Redis fast path + DB unique constraint as the source of truth)
@@ -45,7 +46,7 @@ class PaperAgentContext(FrameContext):
                                 strategy_code=req.strategy_code, strategy_version=req.strategy_version,
                                 side=str(req.side_hint), bar_ts=as_db(req.bar_ts), entry_price=entry, stop_loss=stop,
                                 target_price=target, status="CANDIDATE", decision_run_id=req.run_id,
-                                data_source=req.data_source))
+                                data_source=req.data_source, config_snapshot_version=self.snapshot_version))
             try:
                 s.commit()
             except IntegrityError:
@@ -60,6 +61,7 @@ class PaperAgentContext(FrameContext):
                            strategy_code=req.strategy_code, strategy_version=req.strategy_version,
                            bar_ts=as_db(req.bar_ts), mode=req.mode, data_source=req.data_source,
                            session_id=self.session_id, status="RUNNING", started_at=as_db(self.now()),
+                           config_snapshot_version=self.snapshot_version,
                            summary={"request": req.model_dump(mode="json")}))
             s.commit()
 

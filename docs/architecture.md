@@ -58,3 +58,14 @@
 
 See the README's project tree. Each module has a single responsibility and no module under
 `agents/` imports from `execution/`.
+
+## Configuration management (v0.2)
+
+All runtime settings are stored in MySQL and managed from the dashboard through a single
+`ConfigService` (validation → hard limits → dependency checks → confirmation → version → audit).
+Sessions run on immutable configuration snapshots; see [configuration.md](configuration.md).
+
+## Repositories
+
+- `ai_algo_trading_platform_backend`: backend, infrastructure, docs, scripts (this repository).
+- `ai_algo_trading_platform_frontend`: React dashboard and the Chrome end-to-end test, cloned into `./frontend`.

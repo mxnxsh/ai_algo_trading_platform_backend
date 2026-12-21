@@ -35,7 +35,9 @@ def entry_order_id(signal_key: str) -> str:
 
 class ExecutionGateway:
     def __init__(self, broker: PaperBroker, config: Callable[[], TradingConfig],
-                 account: Callable[[], AccountState], meta: Callable[[str], object]):
+                 account: Callable[[], AccountState], meta: Callable[[str], object],
+                 snapshot: Callable[[], int | None] | None = None):
+        self.snapshot = snapshot or (lambda: None)
         self.broker = broker
         self.config = config
         self.account = account
@@ -64,6 +66,7 @@ class ExecutionGateway:
                 meta={"run_id": req.run_id, "strategy_code": req.strategy_code, "strategy_version": req.strategy_version,
                       "planned_rr": risk.reward_risk_ratio, "risk_amount": recheck.risk_amount, "market_regime": state["market"].market_regime
                       if state.get("market") is not None else None, "variant": req.variant,
+                      "config_snapshot_version": self.snapshot(),
                       "features": _features(state)})
         except DuplicateOrderError:
             return {"status": "DUPLICATE_ORDER", "client_order_id": entry_order_id(req.signal_key)}

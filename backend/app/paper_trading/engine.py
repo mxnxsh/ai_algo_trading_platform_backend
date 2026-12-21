@@ -41,7 +41,6 @@ from app.paper_trading.context import PaperAgentContext
 from app.paper_trading.store import BrokerStore
 from app.portfolio.tracker import DailyRiskTracker
 from app.scanner.scanner import snapshot_row
-from app.services.config_service import active_strategy, active_trading_config
 from app.strategies.registry import build_strategy
 
 log = logging.getLogger(__name__)
@@ -61,8 +60,17 @@ class EngineError(RuntimeError):
 
 
 class TradingEngine:
-    def __init__(self, settings, session_factory, bus, kv, news_service=None, calendar=None, on_day_closed=None):
+    def __init__(self, settings, session_factory, bus, kv, news_service=None, calendar=None, on_day_closed=None,
+                 config_service=None, llm=None, notifier=None):
         self.settings = settings
+        self.cs = config_service
+        self.llm = llm
+        self.notifier = notifier
+        self.resolved = None
+        self.provider_name: str | None = None
+        self.excluded_symbols: dict[str, list[str]] = {}
+        self.eligibility: dict | None = None
+        self.tick_tol = (5, 120)
         self.sf = session_factory
         self.bus = bus
         self.kv = kv
@@ -99,14 +107,54 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ lifecycle
     def _load_config(self) -> None:
+        """Resolve the runtime configuration from MySQL and freeze it as a snapshot for this session."""
+        from app.configuration.resolver import ResolveError, resolve, snapshot
+        from app.configuration.schemas import SystemAgentExecution, SystemDataFreshness
+        from app.database.models import SystemConfig
+
         with self.sf() as s:
-            self.config_version, self.config = active_trading_config(s)
-            st, sc = active_strategy(s)
-            self.strategy = build_strategy(st.code, sc.params, sc.version)
-            self.strategy_code, self.strategy_version = st.code, sc.version
+            try:
+                rc = resolve(s)
+            except ResolveError as e:
+                raise EngineError(str(e)) from e
+            snapshot(s, rc, note="session start")
+            s.commit()
+            self.resolved = rc
+            self.config = rc.trading
+            self.config_version = rc.snapshot_version
+            self.strategy = build_strategy(rc.strategy_type, rc.strategy_params, rc.strategy_version, code=rc.strategy_code)
+            self.strategy_code, self.strategy_version = rc.strategy_code, rc.strategy_version
+            fr = s.scalar(select(SystemConfig).where(SystemConfig.name == "data_freshness"))
+            fv = SystemDataFreshness.model_validate(fr.value if fr else {})
+            self.tick_tol = (fv.tick_max_future_seconds, fv.tick_max_age_seconds)
+            ae = s.scalar(select(SystemConfig).where(SystemConfig.name == "agent_execution"))
+            self.checkpointing = SystemAgentExecution.model_validate(ae.value if ae else {}).checkpointing_enabled
             stocks = s.scalars(select(Stock).where(Stock.symbol.in_(self.config.watchlist + ["NIFTY50"]))).all()
             self.meta = {x.symbol: StockMeta(x.symbol, x.sector, x.tick_size, x.intraday_short_allowed) for x in stocks}
             self.security_ids = {x.symbol: (x.dhan_security_id, x.dhan_segment) for x in stocks if x.dhan_security_id}
+
+    def _provider_row(self, name: str | None, mode: str | None):
+        """Pick the market-data provider: explicit name, else first enabled of `mode` type, else the primary."""
+        from app.database.models import MarketDataProviderConfig as M
+
+        with self.sf() as s:
+            rows = s.scalars(select(M).order_by(M.id)).all()
+        if name:
+            row = next((r for r in rows if r.name == name), None)
+            if row is None:
+                raise EngineError(f"market data provider '{name}' not found")
+        elif mode:
+            row = next((r for r in rows if r.provider_type == mode and r.enabled), None)
+            if row is None:
+                raise EngineError(f"no enabled market data provider of type '{mode}'")
+        else:
+            row = next((r for r in rows if r.enabled and (r.value or {}).get("role") == "primary"), None)
+            if row is None:
+                raise EngineError("no primary market data provider configured (Provider Management)")
+        if not row.enabled:
+            raise EngineError(f"market data provider '{row.name}' is disabled")
+        fallback = next((r for r in rows if r.enabled and (r.value or {}).get("role") == "fallback" and r.id != row.id), None)
+        return row, fallback
 
     def _market_open(self, ts: datetime) -> bool:
         if isinstance(self.clock, SimulatedClock):
@@ -117,21 +165,23 @@ class TradingEngine:
         except CalendarNotLoadedError:
             return False
 
-    def _build_provider(self, mode: str, replay_frames: dict | None):
+    def _build_provider(self, row, replay_frames: dict | None):
         from app.market_data.mock_provider import MockMarketDataProvider
 
+        mode, v = row.provider_type, dict(row.value or {})
+        creds = self.cs.credentials("market_data_provider", row.name) if self.cs else {}
         symbols = self.config.watchlist + ["NIFTY50"]
         if mode == "mock":
             self.clock = Clock()
-            return MockMarketDataProvider(self.clock, seed=self.settings.mock_seed), DataSource.MOCK
+            return MockMarketDataProvider(self.clock, seed=v.get("seed", 42), interval=v.get("tick_interval_seconds", 1.0)), DataSource.MOCK
         if mode in ("csv_replay", "synthetic_replay"):
             from app.market_data.csv_provider import CsvReplayProvider, read_candle_csv
 
             frames = replay_frames
             if frames is None and mode == "csv_replay":
-                path = self.settings.csv_replay_path
+                path = v.get("path")
                 if not path or not Path(path).exists():
-                    raise EngineError("CSV_REPLAY_PATH is not set or does not exist")
+                    raise EngineError(f"CSV replay path is not set or does not exist ({path})")
                 frames = {}
                 p = Path(path)
                 for f in ([p] if p.is_file() else sorted(p.glob("*.csv"))):
@@ -141,37 +191,57 @@ class TradingEngine:
 
                 today = datetime.now(UTC).astimezone(IST).date()
                 days, d = [], today
-                while len(days) < 2:
+                while len(days) < v.get("days", 2):
                     d -= timedelta(days=1)
                     if d.weekday() < 5:
                         days.append(d)
-                frames = generate_synthetic_history(symbols, sorted(days), seed=self.settings.mock_seed)
+                frames = generate_synthetic_history(symbols, sorted(days), seed=v.get("seed", 42))
+            frames = {k: f for k, f in frames.items() if k in symbols}
             start = min(f.index[0] for f in frames.values() if len(f)).to_pydatetime()
             self.clock = SimulatedClock(start)
-            prov = CsvReplayProvider(frames, self.clock, speed=self.settings.csv_replay_speed)
+            speed = v.get("speed", self.settings.csv_replay_speed)
+            if self.settings.app_env == "test":
+                speed = self.settings.csv_replay_speed
+            prov = CsvReplayProvider(frames, self.clock, speed=speed)
             if mode == "synthetic_replay":
                 from app.market_data.base import ProviderStatus
 
-                prov.status = ProviderStatus(name="synthetic_replay", source=DataSource.SYNTHETIC,
+                prov.status = ProviderStatus(name=row.name, source=DataSource.SYNTHETIC,
                                              details={"warning": "SYNTHETIC DATA - not real market prices"})
                 return prov, DataSource.SYNTHETIC
+            prov.status.name = row.name
             return prov, DataSource.CSV_REPLAY
         if mode == "dhan":
-            if not self.settings.dhan_configured:
-                raise EngineError("Dhan credentials missing (DHAN_CLIENT_ID / DHAN_ACCESS_TOKEN)")
+            if not (creds.get("client_id") and creds.get("access_token")):
+                raise EngineError("Dhan credentials missing (Provider Management > dhan > credentials)")
             from app.market_data.dhan import DhanMarketDataProvider
 
             if not self.security_ids:
-                raise EngineError("no Dhan security ids; run scripts/sync_dhan_instruments.py")
+                raise EngineError("no Dhan security ids; use Provider Management > Sync instrument master")
             self.clock = Clock()
             self.calendar.ensure_loaded(self.clock.now_ist().date())
-            return DhanMarketDataProvider(self.settings.dhan_client_id.get_secret_value(),
-                                          self.settings.dhan_access_token.get_secret_value(), self.security_ids,
-                                          ist_epoch=self.settings.dhan_ltt_is_ist_epoch), DataSource.DHAN
-        raise EngineError(f"unknown market data mode {mode}")
+            ws = {}
+            try:
+                ws = self.cs.get_value("system", "websocket")
+            except Exception:
+                pass
+            return DhanMarketDataProvider(creds["client_id"], creds["access_token"], self.security_ids,
+                                          ist_epoch=v.get("ltt_is_ist_epoch", True),
+                                          max_backoff=ws.get("feed_max_backoff_seconds", 60)), DataSource.DHAN
+        raise EngineError(f"unknown market data provider type {mode}")
+
+    async def _preflight(self, row) -> dict:
+        from app.services.provider_tests import test_market_data
+
+        creds = self.cs.credentials("market_data_provider", row.name) if self.cs else {}
+        res = await test_market_data(row.provider_type, row.value or {}, creds)
+        if self.cs:
+            self.cs.record_status("market_data_provider", row.name, res["ok"], res.get("latency_ms"),
+                                  None if res["ok"] else res["detail"])
+        return res
 
     async def start(self, mode: str | None = None, replay_frames: dict | None = None,
-                    resume_session_id: int | None = None, notes: str | None = None) -> dict:
+                    resume_session_id: int | None = None, notes: str | None = None, provider: str | None = None) -> dict:
         if self.state not in (EngineState.STOPPED,):
             raise EngineError(f"engine is {self.state}")
         self.state = EngineState.STARTING
@@ -179,10 +249,22 @@ class TradingEngine:
         self.counters = {k: 0 for k in self.counters}
         self.last_error, self.pause_reason, self._eod_flattened = None, None, None
         try:
+            if self.cs is not None and not self.cs.get_value("trading_mode", "paper").get("enabled", True):
+                raise EngineError("paper trading is disabled (Paper Trading > settings)")
             self._load_config()
-            mode = mode or self.settings.market_data_mode
-            self.provider, source = self._build_provider(mode, replay_frames)
-            label = "synthetic_replay" if mode == "synthetic_replay" else str(source)
+            row, fallback = self._provider_row(provider, mode)
+            if replay_frames is None and row.provider_type in ("dhan", "csv_replay"):
+                pre = await self._preflight(row)
+                if not pre["ok"]:
+                    if fallback is None:
+                        raise EngineError(f"provider {row.name} failed pre-flight: {pre['detail']}")
+                    self._risk_event("MARKET_DATA_FAILOVER", "WARN",
+                                     detail={"primary": row.name, "fallback": fallback.name, "reason": pre["detail"]})
+                    row = fallback
+            self.provider_name = row.name
+            self.provider, source = self._build_provider(row, replay_frames)
+            label = "synthetic_replay" if row.provider_type == "synthetic_replay" else str(source)
+            mode = row.provider_type
             self.data_source = label
             now = self.clock.now()
             with self.sf() as s:
@@ -205,6 +287,8 @@ class TradingEngine:
                 self.session_id = sess.id
             events_store = BrokerStore(self.sf, self.session_id, label, self.strategy_code, self.strategy_version,
                                        bus=self.bus, on_trade_closed=self._on_trade_closed)
+            events_store.snapshot_version = self.config_version
+            self.store = events_store
             self.broker = PaperBroker(self.config.risk.virtual_capital, self.config.execution, self.clock,
                                       is_market_open=self._market_open,
                                       tick_size=lambda sym: self.meta.get(sym, StockMeta(sym)).tick_size,
@@ -217,26 +301,29 @@ class TradingEngine:
             if resume_session_id:
                 self._restore_day_stats()
             gateway = ExecutionGateway(self.broker, lambda: self.config, self.tracker.account_state,
-                                       lambda sym: self.meta.get(sym, StockMeta(sym)))
+                                       lambda sym: self.meta.get(sym, StockMeta(sym)), snapshot=lambda: self.config_version)
             self.ctx = PaperAgentContext(self.config, self.strategy, now=self.clock.now,
                                          account=self.tracker.account_state, meta=self.meta,
                                          quote=lambda sym: self.provider.latest_quote(sym), news=self._news_query,
                                          session_factory=self.sf, session_id=self.session_id, kv=self.kv,
                                          bus=self.bus, gateway=gateway)
-            await self._open_checkpointer()
-            self.graph = build_trade_graph(self.ctx, timeout=self.settings.agent_timeout_seconds,
-                                           news_timeout=self.settings.news_agent_timeout_seconds,
-                                           retries=self.settings.agent_max_retries, checkpointer=self.checkpointer)
+            self.ctx.snapshot_version = self.config_version
+            if self.checkpointing:
+                await self._open_checkpointer()
+            self._build_graph()
             if resume_session_id:
                 await self._recover_runs()
             await self._warmup(mode)
+            self._apply_eligibility(mode)
             await self.provider.connect(self.config.watchlist + ["NIFTY50"])
             self.state = EngineState.RUNNING
             self.replay_done = False
             self._task = asyncio.create_task(self._run())
-            self._risk_event("ENGINE_STARTED", "INFO", detail={"data_source": label, "recovery": recovery,
-                                                                  "config_version": self.config_version,
-                                                                  "strategy_version": self.strategy_version})
+            self._risk_event("ENGINE_STARTED", "INFO", detail={"data_source": label, "provider": self.provider_name,
+                                                                  "recovery": recovery,
+                                                                  "config_snapshot": self.config_version,
+                                                                  "strategy": f"{self.strategy_code} v{self.strategy_version}",
+                                                                  "excluded_symbols": self.excluded_symbols})
             self._publish_status()
             return self.status()
         except Exception as e:
@@ -244,6 +331,129 @@ class TradingEngine:
             self.last_error = f"{type(e).__name__}: {e}"
             await self._close_checkpointer()
             raise
+
+    def _build_graph(self) -> None:
+        rc = self.resolved
+        self.graph = build_trade_graph(self.ctx, checkpointer=self.checkpointer,
+                                       agent_runtime=rc.agent_runtime if rc else None,
+                                       disabled_agents=rc.disabled_agents if rc else None)
+
+    def _apply_eligibility(self, mode: str) -> None:
+        """Only symbols that pass liquidity/eligibility validation are traded (real-data sessions)."""
+        from app.universe.eligibility import validate_symbols
+
+        self.excluded_symbols = {}
+        filters = (self.resolved.universe_filters if self.resolved else None) or {}
+        if mode != "dhan" or not filters:
+            self.eligibility = {"mode": mode, "note": "non-real data: eligibility not evaluated (UNVERIFIED)"}
+            return
+        with self.sf() as s:
+            rep = validate_symbols(s, self.config.watchlist, filters, require_dhan_id=True, frames=self.windows,
+                                   data_basis="Dhan warm-up history")
+        self.eligibility = rep
+        keep = [sym for sym in self.config.watchlist if rep["results"].get(sym, {}).get("status") == "PASS"]
+        self.excluded_symbols = {sym: rep["results"][sym]["reasons"] for sym in self.config.watchlist if sym not in keep}
+        if not keep:
+            raise EngineError(f"no universe symbol passed eligibility checks: {self.excluded_symbols}")
+        if self.excluded_symbols:
+            self._risk_event("SYMBOLS_EXCLUDED_BY_ELIGIBILITY", "WARN", detail=self.excluded_symbols)
+        self.config = self.config.model_copy(update={"watchlist": keep})
+        self.ctx.config = self.config
+
+    # ------------------------------------------------------------------ config safety
+    def pending_config(self) -> dict:
+        if not self.resolved or not self.cs or self.state == EngineState.STOPPED:
+            return {"active_session": False, "changes": []}
+        cur = self.cs.current_sources()
+        changes = [{"config": k, "session_version": v, "current_version": cur.get(k)}
+                   for k, v in self.resolved.sources.items() if cur.get(k) != v]
+        # strategy activation switch
+        active = [k for k in cur if k.startswith("strategy/")]
+        with self.sf() as s:
+            from app.database.models import Strategy as St
+
+            en = s.scalar(select(St).where(St.enabled.is_(True)))
+        if en is not None and en.code != self.strategy_code:
+            changes.append({"config": "active strategy", "session_version": self.strategy_code, "current_version": en.code})
+        del active
+        return {"active_session": True, "snapshot_version": self.config_version, "changes": changes}
+
+    def apply_pending_config(self, principal) -> dict:
+        """Explicit safe transition: engine must be PAUSED with no pending entry orders. Universe, virtual
+        capital and the market-data provider are deferred to the next session."""
+        from app.configuration.resolver import ResolveError, resolve, snapshot
+        from app.execution.interfaces import OrderPurpose
+
+        if self.state != EngineState.PAUSED:
+            raise EngineError("pause the engine before applying configuration changes")
+        if any(o.purpose == OrderPurpose.ENTRY for o in self.broker.active_orders()):
+            raise EngineError("wait until pending entry orders are filled or cancelled")
+        with self.sf() as s:
+            try:
+                rc = resolve(s)
+            except ResolveError as e:
+                raise EngineError(str(e)) from e
+            deferred = []
+            if set(rc.trading.watchlist) != set(self.resolved.trading.watchlist):
+                deferred.append("trading universe (applies to the next session)")
+            if rc.trading.risk.virtual_capital != self.config.risk.virtual_capital:
+                deferred.append("virtual capital (applies to the next session / portfolio reset)")
+            keep_watch = list(self.config.watchlist)
+            rc.trading = rc.trading.model_copy(update={
+                "watchlist": keep_watch,
+                "risk": rc.trading.risk.model_copy(update={"virtual_capital": self.config.risk.virtual_capital})})
+            prev = self.config_version
+            snapshot(s, rc, actor=principal.name, note="safe transition")
+            s.commit()
+        self.resolved, self.config, self.config_version = rc, rc.trading, rc.snapshot_version
+        self.strategy = build_strategy(rc.strategy_type, rc.strategy_params, rc.strategy_version, code=rc.strategy_code)
+        self.strategy_code, self.strategy_version = rc.strategy_code, rc.strategy_version
+        self.ctx.config, self.ctx.strategy, self.ctx.snapshot_version = self.config, self.strategy, self.config_version
+        self.store.snapshot_version = self.config_version
+        self.store.strategy_code, self.store.strategy_version = self.strategy_code, self.strategy_version
+        self.broker.ex = self.config.execution
+        for sym, w in self.windows.items():
+            if len(w) > 1:
+                self.ctx.set_frame(sym, self.strategy.prepare(w))
+        self._build_graph()
+        detail = {"from_snapshot": prev, "to_snapshot": self.config_version, "deferred": deferred,
+                  "open_positions_keep_their_levels": len(self.broker.open_positions())}
+        self._risk_event("CONFIG_SAFE_TRANSITION", "WARN", detail=detail)
+        if self.cs:
+            self.cs.audit_action(principal, "SAFE_TRANSITION", "engine", f"session-{self.session_id}", "APPLIED",
+                                 detail=detail)
+        self._publish_status()
+        return {"applied": True, **detail}
+
+    def reset_portfolio(self, principal, capital: float | None = None) -> dict:
+        """Start a fresh virtual portfolio. Requires a stopped engine; history is kept."""
+        from app.database.models import Portfolio
+
+        if self.state != EngineState.STOPPED:
+            raise EngineError("stop the engine before resetting the virtual portfolio")
+        cap = capital or (self.cs.get_value("trading_mode", "paper")["virtual_capital"] if self.cs else
+                          self.config.risk.virtual_capital)
+        now = datetime.now(UTC)
+        with self.sf() as s:
+            archived = []
+            for r in s.scalars(select(PaperTradingSession).where(PaperTradingSession.status == "INTERRUPTED")).all():
+                r.status = "ARCHIVED"
+                archived.append(r.id)
+            sess = PaperTradingSession(status="RESET", data_source="none", started_at=as_db(now), stopped_at=as_db(now),
+                                       trading_config_version=self.config_version or 0, strategy_code=self.strategy_code
+                                       if self.strategy else "-", strategy_version=self.strategy_version if self.strategy else 0,
+                                       notes=f"virtual portfolio reset to {cap} by {principal.name}")
+            s.add(sess)
+            s.flush()
+            s.add(Portfolio(session_id=sess.id, initial_capital=cap, cash=cap, peak_equity=cap))
+            s.commit()
+            sid = sess.id
+        detail = {"capital": cap, "reset_session_id": sid, "archived_interrupted_sessions": archived}
+        if self.cs:
+            self.cs.audit_action(principal, "RESET_VIRTUAL_PORTFOLIO", "trading_mode", "paper", "APPLIED", detail=detail)
+        self.broker, self.tracker, self.session_id = None, None, None
+        self._risk_event("VIRTUAL_PORTFOLIO_RESET", "WARN", detail=detail)
+        return detail
 
     async def _open_checkpointer(self) -> None:
         try:
@@ -384,7 +594,7 @@ class TradingEngine:
 
     async def _on_tick(self, t: Tick) -> None:
         self.counters["ticks"] += 1
-        bad = validate_tick_timestamp(t.ts, t.received_at or t.ts)
+        bad = validate_tick_timestamp(t.ts, t.received_at or t.ts, *self.tick_tol)
         if bad:
             self.counters["invalid_ticks"] += 1
             return
@@ -472,7 +682,7 @@ class TradingEngine:
                              p.stop_loss, p.target_price, p.opened_at, p.max_favorable_price,
                              self.meta.get(sym, StockMeta(sym)).tick_size),
                 BarView(now, float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]),
-                        None if pd.isna(r["atr14"]) else float(r["atr14"]), opp),
+                        None if pd.isna(r["atr"]) else float(r["atr"]), opp),
                 now, self.config, self.strategy.params.model_dump())
             self.bus.publish("monitoring", mon.model_dump(mode="json"))
             if mon.action == "EXIT":
@@ -524,10 +734,44 @@ class TradingEngine:
             self.ctx.waits.pop(req.signal_key, None)
         if dec == "APPROVE":
             self.tracker.on_entry(req.signal_key)
+        if state and self.resolved and self.llm is not None:
+            dcfg = self.resolved.agents.get("decision", {})
+            if dcfg.get("params", {}).get("llm_explanations") and dcfg.get("model"):
+                asyncio.create_task(self._explain(req, state, dcfg))
         self.bus.publish("decision", {"run_id": req.run_id, "symbol": req.symbol, "side": str(req.side_hint),
                                       "decision": dec, "summary": state["decision"].reasoning_summary if state else err,
                                       "failed": state["decision"].failed_checks if state else ["run_failed"],
                                       "execution": state.get("execution") if state else None})
+
+    async def _explain(self, req, state, dcfg) -> None:
+        """Plain-language explanation of a decision that has ALREADY been made. Never alters it."""
+        from pydantic import BaseModel, Field
+
+        from app.database.models import AgentRun
+
+        class DecisionExplanation(BaseModel):
+            explanation: str = Field(max_length=800)
+
+        dec = state["decision"]
+        facts = {"symbol": req.symbol, "side": str(req.side_hint), "decision": str(dec.decision),
+                 "checks": [c.model_dump() for c in dec.checks]}
+        try:
+            res = await self.llm.complete_json(dcfg["model"], DecisionExplanation,
+                                               "Explain this already-made, rule-based paper-trading decision in two "
+                                               "plain sentences. Do not recommend trades.",
+                                               str(facts), agent="decision", purpose="decision_explanation")
+            if not res.ok and dcfg.get("fallback_model"):
+                res = await self.llm.complete_json(dcfg["fallback_model"], DecisionExplanation, "Explain briefly.",
+                                                   str(facts), agent="decision", purpose="decision_explanation")
+            if res.ok:
+                with self.sf() as s:
+                    run = s.get(AgentRun, req.run_id)
+                    if run is not None:
+                        run.summary = {**(run.summary or {}), "llm_explanation": res.data["explanation"],
+                                       "llm_model": res.model}
+                        s.commit()
+        except Exception:
+            log.exception("decision explanation failed")
 
     async def _end_of_day(self, force: bool) -> None:
         if self.broker is None or self.current_day is None:
@@ -591,12 +835,17 @@ class TradingEngine:
         elif mode == "dhan":
             from app.market_data.dhan import DhanHistoricalProvider
 
-            prov = DhanHistoricalProvider(self.settings.dhan_client_id.get_secret_value(),
-                                          self.settings.dhan_access_token.get_secret_value(), self.security_ids)
+            creds = self.cs.credentials("market_data_provider", self.provider_name)
+            days = 6
+            try:
+                days = int(self.cs.get_value("market_data_provider", self.provider_name).get("warmup_history_days", 6))
+            except Exception:
+                pass
+            prov = DhanHistoricalProvider(creds["client_id"], creds["access_token"], self.security_ids)
             end = self.clock.now_ist().date()
             for s in syms:
                 try:
-                    frames[s] = await asyncio.to_thread(prov.get_candles, s, end - timedelta(days=6), end)
+                    frames[s] = await asyncio.to_thread(prov.get_candles, s, end - timedelta(days=days), end)
                 except Exception as e:
                     self._risk_event("WARMUP_HISTORY_FAILED", "WARN", symbol=s, detail={"error": type(e).__name__})
         for s, f in frames.items():
@@ -641,6 +890,8 @@ class TradingEngine:
         except Exception:
             log.exception("risk event write failed")
         self.bus.publish("risk_event", {"type": kind, "severity": severity, "symbol": symbol, "detail": detail})
+        if self.notifier is not None and severity in ("WARN", "CRITICAL"):
+            self.notifier.notify(f"{kind}{' ' + symbol if symbol else ''}: {detail or ''}"[:500], severity)
 
     def _news_query(self, symbol: str, as_of: datetime, hours: int):
         from app.agents.context import NewsQueryResult
@@ -671,7 +922,10 @@ class TradingEngine:
             "kill_switch": bool(b and b.kill_switch), "pause_reason": self.pause_reason,
             "last_bar_at": self.last_bar_at.isoformat() if self.last_bar_at else None,
             "counters": self.counters, "last_error": self.last_error, "replay_done": self.replay_done,
-            "config_version": self.config_version, "strategy": getattr(self, "strategy_code", None),
+            "config_version": self.config_version, "config_snapshot_version": self.config_version,
+            "provider_name": self.provider_name, "excluded_symbols": self.excluded_symbols,
+            "universe": self.resolved.universe_name if self.resolved else None,
+            "symbols": len(self.config.watchlist), "strategy": getattr(self, "strategy_code", None),
             "strategy_version": getattr(self, "strategy_version", None),
             "portfolio": None if b is None else {
                 "initial_capital": b.initial_capital, "equity": b.equity(), "cash": round(b.cash, 2),

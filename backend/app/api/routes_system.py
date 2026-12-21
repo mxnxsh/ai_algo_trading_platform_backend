@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.analytics.metrics import compute_metrics
 from app.api.deps import container
-from app.core.security import require_admin
+from app.core.security import require_admin, require_operator
 from app.database.models import PaperTradingSession, Portfolio, Trade
 from app.database.session import db_healthy, get_db
 from app.paper_trading.engine import EngineError
@@ -24,11 +24,15 @@ def health(c=Depends(container)):
     ok, det = db_healthy()
     s = c.settings
     warnings = []
-    if not s.admin_api_token:
+    if not s.admin_api_token and not s.operator_api_token:
         warnings.append("ADMIN_API_TOKEN not set: mutating endpoints are open (development only)")
+    if not s.config_encryption_key:
+        warnings.append("CONFIG_ENCRYPTION_KEY not set: credentials use a development key file")
     if c.engine.data_source and c.engine.data_source != "dhan":
         warnings.append(f"engine is using {c.engine.data_source} data, not real market data")
+    pend = c.engine.pending_config()
     return {"status": "ok" if ok else "degraded", "database": det, "redis": c.kv.health(),
+            "pending_config_changes": len(pend.get("changes", [])),
             "news": c.news.provider_status(), "engine": str(c.engine.state), "execution_mode": "PAPER",
             "paper_trading_enabled": True, "live_trading_enabled": False, "warnings": warnings,
             "interrupted_sessions": c.interrupted_sessions}
@@ -79,6 +83,7 @@ def dashboard(c=Depends(container), db: Session = Depends(get_db)):
 
 
 class StartReq(BaseModel):
+    provider: str | None = None   # market data provider name; default = configured primary
     mode: Literal["mock", "csv_replay", "synthetic_replay", "dhan"] | None = None
     resume_session_id: int | None = None
     notes: str | None = None
@@ -107,10 +112,11 @@ def engine_status(c=Depends(container)):
 
 
 @router.post("/engine/start")
-async def engine_start(body: StartReq, c=Depends(container), actor=Depends(require_admin)):
+async def engine_start(body: StartReq, c=Depends(container), actor=Depends(require_operator)):
     _confirm(body.confirm)
     try:
-        return await c.engine.start(body.mode, resume_session_id=body.resume_session_id, notes=body.notes)
+        return await c.engine.start(body.mode, resume_session_id=body.resume_session_id, notes=body.notes,
+                                    provider=body.provider)
     except EngineError as e:
         raise HTTPException(409, str(e)) from e
     except Exception as e:
@@ -118,13 +124,13 @@ async def engine_start(body: StartReq, c=Depends(container), actor=Depends(requi
 
 
 @router.post("/engine/stop")
-async def engine_stop(body: StopReq, c=Depends(container), actor=Depends(require_admin)):
+async def engine_stop(body: StopReq, c=Depends(container), actor=Depends(require_operator)):
     _confirm(body.confirm)
     return await c.engine.stop(flatten=body.flatten)
 
 
 @router.post("/engine/pause")
-def engine_pause(c=Depends(container), actor=Depends(require_admin)):
+def engine_pause(c=Depends(container), actor=Depends(require_operator)):
     try:
         return c.engine.pause()
     except EngineError as e:
@@ -132,7 +138,7 @@ def engine_pause(c=Depends(container), actor=Depends(require_admin)):
 
 
 @router.post("/engine/resume")
-def engine_resume(c=Depends(container), actor=Depends(require_admin)):
+def engine_resume(c=Depends(container), actor=Depends(require_operator)):
     try:
         return c.engine.resume()
     except EngineError as e:
@@ -140,10 +146,24 @@ def engine_resume(c=Depends(container), actor=Depends(require_admin)):
 
 
 @router.post("/engine/kill-switch")
-def engine_kill(body: KillReq, c=Depends(container), actor=Depends(require_admin)):
+def engine_kill(body: KillReq, c=Depends(container), actor=Depends(require_operator)):
     _confirm(body.confirm)
     try:
         return c.engine.kill_switch(body.active, body.flatten)
+    except EngineError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+class ApplyReq(BaseModel):
+    confirm: bool = False
+
+
+@router.post("/engine/apply-config")
+def engine_apply_config(body: ApplyReq, c=Depends(container), actor=Depends(require_admin)):
+    """Explicit safe transition of a PAUSED session to the current configuration."""
+    _confirm(body.confirm)
+    try:
+        return c.engine.apply_pending_config(actor)
     except EngineError as e:
         raise HTTPException(409, str(e)) from e
 

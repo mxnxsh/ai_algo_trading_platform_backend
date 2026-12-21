@@ -38,11 +38,18 @@ def decide(req: EvaluationRequest, ctx: AgentContext, *, duplicate: bool,
            news: NewsIntelligenceOutput | None, volatility: VolatilityLiquidityOutput | None,
            risk: RiskManagementOutput | None) -> FinalDecisionOutput:
     pol = ctx.config.agents
-    used = VARIANT_AGENTS.get(req.variant, VARIANT_AGENTS["D"])
+    disabled = set(pol.disabled_agents)
+    used = VARIANT_AGENTS.get(req.variant, VARIANT_AGENTS["D"]) - disabled
     checks: list[DecisionCheck] = []
 
     def add(name, passed, detail="", transient=False):
         checks.append(DecisionCheck(name=name, passed=bool(passed), detail=detail, transient=transient))
+
+    # Optional agents switched off in configuration are listed explicitly, never silently dropped.
+    for agent, check in (("market", "market_suitable"), ("news", "news_risk"), ("volatility", "liquidity")):
+        if agent in disabled and agent in VARIANT_AGENTS.get(req.variant, VARIANT_AGENTS["D"]):
+            checks.append(DecisionCheck(name=check, passed=True, skipped=True,
+                                        detail=f"{agent} agent disabled by configuration (optional for this strategy)"))
 
     add("not_duplicate", not duplicate, "signal key already processed" if duplicate else "")
 
@@ -102,6 +109,14 @@ def decide(req: EvaluationRequest, ctx: AgentContext, *, duplicate: bool,
         over = len(acct.open_positions) >= ctx.config.risk.max_open_positions or \
             acct.trades_today >= ctx.config.risk.max_trades_per_day
         add("position_limits", not hit and not over, ",".join(hit) or ("limit reached" if over else "within limits"))
+
+    # Confidence thresholds can only TIGHTEN the decision (an extra failing check), never loosen it.
+    for agent_name, out in (("market", market), ("technical", technical), ("volatility", volatility)):
+        thr = pol.confidence_thresholds.get(agent_name)
+        if thr is None or out is None or not out.ok or agent_name in disabled:
+            continue
+        conf = out.summary_confidence()
+        add(f"{agent_name}_confidence", conf is not None and conf >= thr, f"confidence {conf} (threshold {thr})")
 
     failed = [c for c in checks if not c.passed]
     if not failed:

@@ -1,8 +1,8 @@
-"""Environment-level settings (infrastructure, secrets, execution-mode safety).
+"""Environment-level settings: infrastructure, bootstrap secrets and execution-mode safety.
 
-Trading/risk/strategy parameters live in the database (see app.core.trading_config) so they
-can be edited from the dashboard with version history. Execution mode is NOT one of them:
-it can only be set here, and the only accepted value is paper.
+Everything that is a trading/agent/model/provider/universe setting lives in MySQL and is managed
+from the dashboard (app.configuration). The trading-related values below are only used to SEED an
+empty database on first start. Execution mode is NOT configurable: paper only.
 """
 from __future__ import annotations
 
@@ -39,7 +39,9 @@ class Settings(BaseSettings):
     cors_origins: Annotated[list[str], NoDecode] = ["http://localhost:5173", "http://localhost:8080"]
 
     # --- Security ---
-    admin_api_token: SecretStr | None = None
+    admin_api_token: SecretStr | None = None        # role admin: configuration, credentials, everything
+    operator_api_token: SecretStr | None = None     # role operator: engine start/stop/pause, backtests, reports
+    config_encryption_key: SecretStr | None = None  # Fernet key for credentials stored in MySQL (required in production)
 
     # --- Market data ---
     market_data_mode: Literal["mock", "csv_replay", "dhan"] = "mock"

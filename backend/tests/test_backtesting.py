@@ -121,6 +121,6 @@ def test_ml_model_refuses_small_samples():
 def test_ml_model_trains_on_enough_trades():
     rng = np.random.default_rng(0)
     trades = [{"side": "LONG", "net_pnl": float(rng.normal()), "entry_at": f"2026-01-01T00:{i:04d}",
-               "features": {"rsi14": float(rng.uniform(40, 70)), "atr_pct": 0.2, "rel_volume": 1.5}} for i in range(150)]
+               "features": {"rsi": float(rng.uniform(40, 70)), "atr_pct": 0.2, "rel_volume": 1.5}} for i in range(150)]
     out = train_research_model(trades)
     assert out["status"] == "ok" and out["used_in_trading"] is False

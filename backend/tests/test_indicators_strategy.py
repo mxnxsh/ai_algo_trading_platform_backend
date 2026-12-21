@@ -61,7 +61,7 @@ def test_indicators_are_causal(synthetic):
     df = synthetic["RELIANCE"].iloc[:600].copy()
     full = compute_indicators(df)
     trunc = compute_indicators(df.iloc[:400])
-    cols = ["ema9", "ema21", "vwap", "rsi14", "atr14", "vol_sma20", "rel_volume"]
+    cols = ["ema_fast", "ema_slow", "vwap", "rsi", "atr", "vol_sma", "rel_volume"]
     pd.testing.assert_frame_equal(full[cols].iloc[:400], trunc[cols])
 
 

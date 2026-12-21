@@ -83,19 +83,20 @@ def relative_volume(volume: pd.Series, period: int = 20) -> pd.Series:
     return volume / base.replace(0, np.nan)
 
 
-def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    """Return a copy with ema9, ema21, vwap, rsi14, atr14, vol_sma20, rel_volume, atr_pct."""
+def compute_indicators(df: pd.DataFrame, ema_fast: int = 9, ema_slow: int = 21, rsi_period: int = 14,
+                       atr_period: int = 14, volume_period: int = 20) -> pd.DataFrame:
+    """Return a copy with ema_fast, ema_slow, vwap, rsi, atr, vol_sma, rel_volume, atr_pct (periods configurable)."""
     out = df.copy()
     if out.empty:
-        for c in ("ema9", "ema21", "vwap", "rsi14", "atr14", "vol_sma20", "rel_volume", "atr_pct"):
+        for c in ("ema_fast", "ema_slow", "vwap", "rsi", "atr", "vol_sma", "rel_volume", "atr_pct"):
             out[c] = pd.Series(dtype=float)
         return out
-    out["ema9"] = ema(out["close"], 9)
-    out["ema21"] = ema(out["close"], 21)
+    out["ema_fast"] = ema(out["close"], ema_fast)
+    out["ema_slow"] = ema(out["close"], ema_slow)
     out["vwap"] = vwap(out)
-    out["rsi14"] = rsi(out["close"], 14)
-    out["atr14"] = atr(out, 14)
-    out["vol_sma20"] = sma(out["volume"], 20)
-    out["rel_volume"] = relative_volume(out["volume"], 20)
-    out["atr_pct"] = out["atr14"] / out["close"] * 100
+    out["rsi"] = rsi(out["close"], rsi_period)
+    out["atr"] = atr(out, atr_period)
+    out["vol_sma"] = sma(out["volume"], volume_period)
+    out["rel_volume"] = relative_volume(out["volume"], volume_period)
+    out["atr_pct"] = out["atr"] / out["close"] * 100
     return out

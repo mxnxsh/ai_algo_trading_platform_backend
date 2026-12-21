@@ -47,36 +47,47 @@ def test_integrations_lists_missing_credentials(client):
 
 
 def test_config_versioning(client):
-    cur = client.get("/api/config/trading").json()
-    cfg = cur["config"]
-    cfg["risk"]["max_trades_per_day"] = 6
-    r = client.put("/api/config/trading", json={"config": cfg, "change_note": "test change"})
-    assert r.status_code == 200 and r.json()["version"] == cur["active_version"] + 1
-    after = client.get("/api/config/trading").json()
-    assert after["config"]["risk"]["max_trades_per_day"] == 6 and len(after["history"]) >= 2
-    cfg["risk"]["max_trades_per_day"] = 8
-    client.put("/api/config/trading", json={"config": cfg, "change_note": "restore"})
+    cur = client.get("/api/config/risk/default").json()
+    v = {**cur["value"], "max_trades_per_day": 6}
+    r = client.put("/api/config/risk/default", json={"value": v, "change_note": "test change"})
+    assert r.status_code == 200 and r.json()["version"] == cur["version"] + 1
+    assert client.get("/api/config/risk/default").json()["value"]["max_trades_per_day"] == 6
+    assert len(client.get("/api/config/risk/default/versions").json()) >= 2
+    r = client.put("/api/config/risk/default", json={"value": {**v, "max_trades_per_day": 8}, "change_note": "restore",
+                                                     "confirm": True})
+    assert r.status_code == 200
 
 
 def test_config_rejects_invalid_and_cannot_enable_live(client):
-    cfg = client.get("/api/config/trading").json()["config"]
-    bad = {**cfg, "risk": {**cfg["risk"], "risk_per_trade_pct": 50}}
-    assert client.put("/api/config/trading", json={"config": bad, "change_note": "bad"}).status_code == 422
-    sneaky = {**cfg, "live_trading_enabled": True}
-    r = client.put("/api/config/trading", json={"config": sneaky, "change_note": "try live"})
-    assert r.status_code == 422  # unknown keys are rejected; execution mode is not configurable
+    cur = client.get("/api/config/risk/default").json()["value"]
+    bad = client.put("/api/config/risk/default", json={"value": {**cur, "risk_per_trade_pct": 50},
+                                                       "change_note": "bad", "confirm": True})
+    assert bad.status_code == 422 and bad.json()["detail"]["code"] == "HARD_LIMIT_VIOLATION"
+    sneaky = client.put("/api/config/risk/default", json={"value": {**cur, "live_trading_enabled": True},
+                                                          "change_note": "try live", "confirm": True})
+    assert sneaky.status_code == 422  # unknown keys are rejected; execution mode is not configurable
+    live = client.get("/api/config/trading_mode/live").json()["value"]
+    r = client.put("/api/config/trading_mode/live", json={"value": {**live, "enabled": True}, "change_note": "go live",
+                                                          "confirm": True})
+    assert r.status_code == 422
+    assert client.post("/api/config/trading_mode/live/enabled", json={"enabled": True, "confirm": True}).status_code == 422
     assert client.get("/api/health").json()["live_trading_enabled"] is False
 
 
 def test_strategy_versioning_and_single_enabled_rule(client):
-    s = {x["code"]: x for x in client.get("/api/strategies").json()}
+    s = {x["name"]: x for x in client.get("/api/strategies").json()}
     assert s["VWAP_PULLBACK"]["enabled"] and not s["ORB"]["enabled"]
-    assert client.post("/api/strategies/ORB/enable").status_code == 409
-    p = s["VWAP_PULLBACK"]["active"]["params"]
-    r = client.put("/api/strategies/VWAP_PULLBACK/params", json={"params": {**p, "target_rr": 3.0}, "change_note": "raise target to 3R"})
-    assert r.status_code == 200 and r.json()["version"] == s["VWAP_PULLBACK"]["active"]["version"] + 1
-    bad = client.put("/api/strategies/VWAP_PULLBACK/params", json={"params": {**p, "target_rr": 0.5}, "change_note": "bad"})
+    p = s["VWAP_PULLBACK"]["value"]
+    r = client.put("/api/config/strategy/VWAP_PULLBACK", json={"value": {**p, "target_rr": 3.5},
+                                                               "change_note": "raise target to 3.5R"})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "CONFIRMATION_REQUIRED"
+    r = client.put("/api/config/strategy/VWAP_PULLBACK", json={"value": {**p, "target_rr": 3.5},
+                                                               "change_note": "raise target to 3.5R", "confirm": True})
+    assert r.status_code == 200 and r.json()["version"] == s["VWAP_PULLBACK"]["version"] + 1
+    bad = client.put("/api/config/strategy/VWAP_PULLBACK", json={"value": {**p, "target_rr": 0.5},
+                                                                 "change_note": "bad", "confirm": True})
     assert bad.status_code == 422
+    client.put("/api/config/strategy/VWAP_PULLBACK", json={"value": p, "change_note": "restore", "confirm": True})
 
 
 def test_engine_controls_require_confirmation(client):
@@ -105,8 +116,13 @@ def test_end_to_end_replay_and_audit_trail(client):
         trades = s.scalars(select(Trade)).all()
         assert runs > 0 and decs >= runs * 3 and sigs == s.scalar(select(func.count(func.distinct(AgentRun.signal_key))))
         assert all(o.is_paper for o in orders)
+        sess_snap = s.get(PaperTradingSession, c.engine.session_id).trading_config_version
+        assert sess_snap and st["config_snapshot_version"] == sess_snap
         for t in trades:
             assert t.data_source == "synthetic_replay" and t.charges > 0
+            assert t.config_snapshot_version == sess_snap          # exact configuration used for the trade
+        assert all(r.config_snapshot_version == sess_snap for r in s.scalars(select(AgentRun)).all())
+        assert all(x.config_snapshot_version == sess_snap for x in s.scalars(select(TradingSignal)).all())
     # API views
     assert len(client.get("/api/agents/overview").json()) == 7
     runs_api = client.get("/api/agents/runs?limit=5").json()
@@ -218,12 +234,18 @@ def test_admin_token_enforced(monkeypatch, client):
 
     s = ctn(client).settings
     monkeypatch.setattr(s, "admin_api_token", SecretStr("secret"))
+    monkeypatch.setattr(s, "operator_api_token", SecretStr("op"))
     from app.core import security
 
     monkeypatch.setattr(security, "get_settings", lambda: s)
     assert client.post("/api/engine/pause").status_code == 401
     assert client.post("/api/engine/pause", headers={"X-Admin-Token": "wrong"}).status_code == 401
     assert client.post("/api/engine/pause", headers={"X-Admin-Token": "secret"}).status_code == 409  # authorised, engine stopped
+    assert client.post("/api/engine/pause", headers={"X-Admin-Token": "op"}).status_code == 409    # operator may control
+    cur = client.get("/api/config/risk/default").json()["value"]
+    r = client.put("/api/config/risk/default", headers={"X-Admin-Token": "op"},
+                   json={"value": cur, "change_note": "operator tries config"})
+    assert r.status_code == 403                                                                   # but not configure
 
 
 def test_database_failure_surfaces_in_health(client, monkeypatch):

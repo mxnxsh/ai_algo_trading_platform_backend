@@ -64,7 +64,7 @@ def analyze_market(req: EvaluationRequest, ctx: AgentContext) -> MarketAnalysisO
         out.nifty_change_pct = None if chg is None else round(chg, 3)
         t5 = r.get("trend_5m", "NONE")
         above = float(r["close"]) > float(r["vwap"]) if not pd.isna(r["vwap"]) else None
-        ema_up = (r["ema9"] > r["ema21"]) if not pd.isna(r["ema21"]) else None
+        ema_up = (r["ema_fast"] > r["ema_slow"]) if not pd.isna(r["ema_slow"]) else None
         votes = [t5 == "UP" and 1 or t5 == "DOWN" and -1 or 0,
                  1 if above else -1 if above is False else 0,
                  1 if ema_up else -1 if ema_up is False else 0,
@@ -79,7 +79,7 @@ def analyze_market(req: EvaluationRequest, ctx: AgentContext) -> MarketAnalysisO
         if move5 >= pol.abnormal_index_move_pct:
             regime = "ABNORMAL"
             reasons.append(f"ABNORMAL_INDEX_MOVE_{move5:.2f}PCT_5M")
-        elif not pd.isna(atr_pct) and atr_pct > 0.25:
+        elif not pd.isna(atr_pct) and atr_pct > pol.high_volatility_atr_pct:
             regime = "HIGH_VOLATILITY"
         else:
             regime = {"BULLISH": "TRENDING_UP", "BEARISH": "TRENDING_DOWN"}.get(trend, "RANGE")

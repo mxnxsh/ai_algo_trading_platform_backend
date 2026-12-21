@@ -14,18 +14,13 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import container
 from app.core.clock import as_db, from_db
-from app.core.security import require_admin
-from app.core.trading_config import TradingConfig
+from app.core.security import require_admin, require_operator
 from app.database.models import (
     Backtest,
     BacktestTrade,
-    Strategy,
-    StrategyConfig,
-    TradingConfigVersion,
     ValidationReport,
 )
 from app.database.session import get_db
-from app.services import config_service as cs
 from app.validation.program import ValidationError
 from app.validation.readiness import run_readiness_checks
 
@@ -33,79 +28,12 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
 
 
-# ------------------------------------------------------------------ configuration
-class TradingConfigUpdate(BaseModel):
-    config: TradingConfig
-    change_note: str = Field(..., min_length=3, max_length=500)
-
-
-@router.get("/config/trading")
-def get_trading_config(db: Session = Depends(get_db)):
-    ver, cfg = cs.active_trading_config(db)
-    hist = db.scalars(select(TradingConfigVersion).order_by(TradingConfigVersion.version.desc()).limit(50)).all()
-    return {"active_version": ver, "config": cfg.model_dump(mode="json"), "execution_mode": "PAPER (not configurable)",
-            "history": [{"version": h.version, "is_active": h.is_active, "note": h.change_note, "by": h.created_by,
-                         "created_at": h.created_at.isoformat()} for h in hist]}
-
-
-@router.put("/config/trading")
-def put_trading_config(body: TradingConfigUpdate, db: Session = Depends(get_db), actor=Depends(require_admin),
-                       c=Depends(container)):
-    ver = cs.update_trading_config(db, body.config, actor, body.change_note)
-    db.commit()
-    return {"version": ver, "note": "applies to the next engine start" if str(c.engine.state) != "STOPPED" else "active"}
-
-
-class StrategyParamsUpdate(BaseModel):
-    params: dict
-    change_note: str = Field(..., min_length=3, max_length=500)
-
-
-@router.get("/strategies")
-def strategies(db: Session = Depends(get_db)):
-    out = []
-    for st in db.scalars(select(Strategy).order_by(Strategy.id)).all():
-        vers = db.scalars(select(StrategyConfig).where(StrategyConfig.strategy_id == st.id)
-                          .order_by(StrategyConfig.version.desc())).all()
-        out.append({"code": st.code, "name": st.name, "description": st.description, "enabled": st.enabled,
-                    "experimental": st.experimental,
-                    "active": next(({"version": v.version, "params": v.params} for v in vers if v.is_active), None),
-                    "versions": [{"version": v.version, "params": v.params, "note": v.change_note, "by": v.created_by,
-                                  "created_at": v.created_at.isoformat(), "is_active": v.is_active} for v in vers]})
-    return out
-
-
-@router.put("/strategies/{code}/params")
-def put_strategy_params(code: str, body: StrategyParamsUpdate, db: Session = Depends(get_db), actor=Depends(require_admin)):
-    try:
-        ver = cs.update_strategy_params(db, code.upper(), body.params, actor, body.change_note)
-    except LookupError as e:
-        raise HTTPException(404, str(e)) from e
-    except Exception as e:
-        raise HTTPException(422, str(e)) from e
-    db.commit()
-    return {"strategy": code.upper(), "version": ver}
-
-
-@router.post("/strategies/{code}/{action}")
-def toggle_strategy(code: str, action: Literal["enable", "disable"], db: Session = Depends(get_db),
-                    actor=Depends(require_admin)):
-    try:
-        cs.set_strategy_enabled(db, code.upper(), action == "enable", actor)
-    except LookupError as e:
-        raise HTTPException(404, str(e)) from e
-    except ValueError as e:
-        raise HTTPException(409, str(e)) from e
-    db.commit()
-    return {"strategy": code.upper(), "enabled": action == "enable"}
-
-
 # ------------------------------------------------------------------ backtests
 class BacktestRequest(BaseModel):
     name: str = "backtest"
     kind: Literal["single", "comparative", "split", "walk_forward"] = "single"
     data_source: Literal["csv", "synthetic"] = "csv"
-    strategy_code: str = "VWAP_PULLBACK"
+    strategy_code: str | None = None   # default: the active strategy
     strategy_params: dict | None = None
     symbols: list[str] = Field(default_factory=lambda: ["RELIANCE", "HDFCBANK", "INFY", "NIFTY50"])
     start: date | None = None
@@ -146,20 +74,29 @@ def _load_frames(req: BacktestRequest, settings):
 
 
 def _bt_cfg(req: BacktestRequest, db: Session):
+    """Backtests use the CURRENT database configuration (resolved like a session) plus form overrides."""
     from app.backtesting.engine import BacktestConfig
+    from app.configuration.resolver import ResolveError, resolve
 
-    _, tc = cs.active_trading_config(db)
+    try:
+        rc = resolve(db, strategy_code=req.strategy_code)
+    except ResolveError as e:
+        raise HTTPException(422, str(e)) from e
+    tc = rc.trading.model_copy(deep=True)
     if req.slippage_bps is not None:
         tc.execution.slippage_bps = req.slippage_bps
     if req.spread_bps is not None:
         tc.execution.assumed_spread_bps = req.spread_bps
     if req.brokerage_model:
         tc.execution.brokerage_model = req.brokerage_model
-    st, sc = cs.active_strategy(db, req.strategy_code)
-    return BacktestConfig(name=req.name, strategy_code=st.code, strategy_params=req.strategy_params or sc.params,
-                          strategy_version=sc.version, symbols=[s.upper() for s in req.symbols], start=req.start,
-                          end=req.end, initial_capital=req.initial_capital, variant=req.variant, trading_config=tc,
-                          news_mode=req.news_mode, news_unavailable_policy=req.news_unavailable_policy)
+    cfg = BacktestConfig(name=req.name, strategy_code=rc.strategy_code, strategy_type=rc.strategy_type,
+                         strategy_params=req.strategy_params or rc.strategy_params, strategy_version=rc.strategy_version,
+                         symbols=[s.upper() for s in req.symbols], start=req.start, end=req.end,
+                         initial_capital=req.initial_capital, variant=req.variant, trading_config=tc,
+                         news_mode=req.news_mode, news_unavailable_policy=req.news_unavailable_policy)
+    return cfg, {"sources": rc.sources, "overrides": {k: v for k, v in req.model_dump(mode="json").items()
+                                                      if k in ("slippage_bps", "spread_bps", "brokerage_model",
+                                                               "strategy_params", "news_unavailable_policy")}}
 
 
 def _save_result(sf, bt_id: int, res, extra: dict | None = None):
@@ -218,10 +155,10 @@ async def _run_bt(c, bt_ids: dict, req: BacktestRequest, cfg, frames, quality):
 
 
 @router.post("/backtests")
-async def create_backtest(req: BacktestRequest, db: Session = Depends(get_db), actor=Depends(require_admin),
+async def create_backtest(req: BacktestRequest, db: Session = Depends(get_db), actor=Depends(require_operator),
                           c=Depends(container)):
     frames, source, quality = _load_frames(req, c.settings)
-    cfg = _bt_cfg(req, db)
+    cfg, snap = _bt_cfg(req, db)
     group = str(uuid.uuid4())
     ids = {}
     variants = list("ABCD") if req.kind == "comparative" else [req.variant]
@@ -229,7 +166,7 @@ async def create_backtest(req: BacktestRequest, db: Session = Depends(get_db), a
         b = Backtest(name=f"{req.name}" + (f" [{v}]" if req.kind == "comparative" else ""), group_id=group, variant=v,
                      split=req.kind, status="RUNNING", strategy_code=cfg.strategy_code, strategy_version=cfg.strategy_version,
                      params=req.model_dump(mode="json"), symbols=cfg.symbols, start_date=req.start, end_date=req.end,
-                     data_source=source)
+                     data_source=source, config_snapshot=snap)
         db.add(b)
         db.flush()
         ids[v if req.kind == "comparative" else "main"] = b.id

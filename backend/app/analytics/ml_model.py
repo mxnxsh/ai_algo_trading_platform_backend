@@ -8,7 +8,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-NUMERIC = ["rsi14", "atr_pct", "rel_volume", "momentum_score", "liquidity_score", "spread_pct", "market_strength",
+NUMERIC = ["rsi", "atr_pct", "rel_volume", "momentum_score", "liquidity_score", "spread_pct", "market_strength",
            "nifty_change_pct"]
 MIN_TRADES = 100
 
@@ -18,7 +18,7 @@ def _frame(trades: list[dict]) -> pd.DataFrame:
     for t in trades:
         f = t.get("features") or {}
         row = {k: f.get(k) for k in NUMERIC}
-        close, vwap, e9, e21 = f.get("close"), f.get("vwap"), f.get("ema9"), f.get("ema21")
+        close, vwap, e9, e21 = f.get("close"), f.get("vwap"), f.get("ema_fast"), f.get("ema_slow")
         row["vwap_dist_pct"] = (close / vwap - 1) * 100 if close and vwap else None
         row["ema_spread_pct"] = (e9 / e21 - 1) * 100 if e9 and e21 else None
         row["is_long"] = 1.0 if t["side"] == "LONG" else 0.0

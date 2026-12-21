@@ -51,7 +51,7 @@ def lexicon_sentiment(text: str) -> SentimentResult:
 
 
 class SentimentAnalyzer:
-    def __init__(self, use_finbert: bool = True):
+    def __init__(self, use_finbert: bool = True, model_id: str = "ProsusAI/finbert"):
         self._pipe = None
         self.model_name = "lexicon-v1"
         self.finbert_error: str | None = None
@@ -59,8 +59,8 @@ class SentimentAnalyzer:
             try:
                 from transformers import pipeline  # type: ignore
 
-                self._pipe = pipeline("text-classification", model="ProsusAI/finbert", truncation=True)
-                self.model_name = "ProsusAI/finbert"
+                self._pipe = pipeline("text-classification", model=model_id, truncation=True)
+                self.model_name = model_id
             except Exception as e:  # not installed or no model download
                 self.finbert_error = type(e).__name__
                 log.info("FinBERT unavailable (%s); using lexicon fallback", self.finbert_error)

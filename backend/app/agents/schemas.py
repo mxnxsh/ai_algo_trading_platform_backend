@@ -194,6 +194,7 @@ class DecisionCheck(BaseModel):
     passed: bool
     detail: str = ""
     transient: bool = False
+    skipped: bool = False   # agent disabled by configuration (only possible for agents the strategy does not require)
 
 
 class FinalDecisionOutput(AgentOutput):

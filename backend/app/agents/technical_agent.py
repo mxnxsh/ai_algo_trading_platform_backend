@@ -29,11 +29,11 @@ def analyze_technical(req: EvaluationRequest, ctx: AgentContext) -> TechnicalAna
     out.technical_confidence = round(sum(c.passed for c in conds) / max(1, len(conds)), 3)
 
     r = feats.iloc[i]
-    rsi_v = r.get("rsi14")
-    atr_v = r.get("atr14")
+    rsi_v = r.get("rsi")
+    atr_v = r.get("atr")
     if not pd.isna(rsi_v) and not pd.isna(atr_v) and atr_v > 0:
         m_rsi = (float(rsi_v) - 50) / 50
-        m_ema = max(-1.0, min(1.0, (float(r["close"]) - float(r["ema9"])) / float(atr_v)))
+        m_ema = max(-1.0, min(1.0, (float(r["close"]) - float(r["ema_fast"])) / float(atr_v)))
         out.momentum_score = round(0.5 * m_rsi + 0.5 * m_ema, 3)
     sup, res = swing_levels(feats.iloc[: i + 1], lookback=60)
     out.support, out.resistance = sup, res

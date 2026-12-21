@@ -1,7 +1,9 @@
-"""Trading, risk and agent-policy configuration.
+"""Resolved runtime configuration consumed by the engine, agents, risk engine and backtester.
 
-These defaults are the brief's configuration. Live values are stored versioned in the
-`trading_configs` table and edited from the dashboard. Execution mode is intentionally absent.
+This object is ASSEMBLED from the database by `app.configuration.resolver` (risk_configs,
+trading_mode_configs, system_configs, agent_configs, trading_universe, strategies) and frozen per
+session as a snapshot. Defaults below exist for tests and seeding only. Execution mode is absent on
+purpose: it is not configurable.
 """
 from __future__ import annotations
 
@@ -26,6 +28,9 @@ class RiskLimits(_Strict):
     max_position_notional_pct: float = Field(100.0, gt=0, le=100.0)  # no leverage: <= 100% of capital
     allow_short: bool = True
     max_liquidity_participation_pct: float = Field(5.0, gt=0, le=50.0)  # qty vs avg 1m volume
+    trailing_enabled: bool = True
+    breakeven_at_r: float = Field(1.0, gt=0)
+    trail_atr_mult: float = Field(1.0, gt=0)
 
 
 class SessionConfig(_Strict):
@@ -61,10 +66,15 @@ class AgentPolicy(_Strict):
     min_atr_pct: float = Field(0.08, ge=0)
     max_atr_pct: float = Field(1.2, gt=0)
     max_spread_pct: float = Field(0.06, gt=0)
+    min_avg_turnover_1m: float = Field(200_000.0, ge=0)
     max_relative_volume: float = Field(6.0, gt=1)
     max_bar_move_atr: float = Field(3.0, gt=0)
     abnormal_index_move_pct: float = Field(0.6, gt=0)  # single 5m index move
+    high_volatility_atr_pct: float = Field(0.25, gt=0)
+    abnormal_adverse_move_atr: float = Field(3.0, gt=0)
     min_market_confidence: float = Field(0.0, ge=0, le=1)  # informational by default
+    disabled_agents: list[str] = Field(default_factory=list)
+    confidence_thresholds: dict[str, float] = Field(default_factory=dict)
 
 
 class TradingConfig(_Strict):

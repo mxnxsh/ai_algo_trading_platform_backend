@@ -59,17 +59,19 @@ def monitor_position(pos: PositionView, bar: BarView, now: datetime, cfg: Tradin
         return out
     if bar.atr and bar.atr > 0:
         adverse = (bar.open - bar.low) if pos.side == "LONG" else (bar.high - bar.open)
-        if adverse > cfg.agents.max_bar_move_atr * bar.atr:
+        if adverse > cfg.agents.abnormal_adverse_move_atr * bar.atr:
             out.action, out.reason = "EXIT", "ABNORMAL_ADVERSE_MOVE"
             return out
-    if bar.opposite_signal and held >= cfg.session.min_holding_minutes:
+    if bar.opposite_signal and strategy_params.get("exit_on_opposite_signal", True) \
+            and held >= cfg.session.min_holding_minutes:
         out.action, out.reason = "EXIT", "OPPOSITE_SIGNAL"
         return out
 
-    if strategy_params.get("trailing_enabled") and r_ps > 0 and bar.atr:
+    trailing = cfg.risk.trailing_enabled and strategy_params.get("use_trailing_stop", True)
+    if trailing and r_ps > 0 and bar.atr:
         fav = (pos.max_favorable_price - pos.entry_price) * sign
-        if fav >= strategy_params.get("breakeven_at_r", 1.0) * r_ps:
-            trail = pos.max_favorable_price - sign * strategy_params.get("trail_atr_mult", 1.0) * bar.atr
+        if fav >= cfg.risk.breakeven_at_r * r_ps:
+            trail = pos.max_favorable_price - sign * cfg.risk.trail_atr_mult * bar.atr
             be = pos.entry_price
             cand = max(be, trail) if pos.side == "LONG" else min(be, trail)
             cand = round_tick(cand, pos.tick_size, "down" if pos.side == "LONG" else "up")

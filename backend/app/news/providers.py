@@ -26,6 +26,9 @@ NSE_FEEDS = {
     "nse_announcements": "https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml",
     "nse_financial_results": "https://nsearchives.nseindia.com/content/RSS/Financial_Results.xml",
 }
+BSE_FEEDS = {
+    "bse_announcements": "https://www.bseindia.com/data/xml/announcements.xml",
+}
 USER_AGENT = "ai-algo-trading-research/0.1 (paper-trading research; contact: admin)"
 
 
@@ -88,7 +91,7 @@ def parse_pub_date(s: str | None) -> datetime | None:
     return None
 
 
-def parse_rss(xml_text: str, provider: str) -> tuple[list[RawArticle], int]:
+def parse_rss(xml_text: str, provider: str, source: str = "NSE") -> tuple[list[RawArticle], int]:
     from defusedxml import ElementTree as ET  # safe against XML bombs / XXE
 
     root = ET.fromstring(xml_text)
@@ -102,14 +105,22 @@ def parse_rss(xml_text: str, provider: str) -> tuple[list[RawArticle], int]:
             dropped += 1
             continue
         out.append(RawArticle(provider, f"{title} - {desc}"[:1000] if desc else title, pub, link, desc or None,
-                              "NSE", external_id=link or None))
+                              source, external_id=link or None))
     return out, dropped
 
 
 class NseRssProvider(NewsProvider):
-    name = "nse_rss"
+    """Official exchange RSS feeds (NSE by default; also used for BSE and licensed feeds)."""
 
-    def __init__(self, feeds: dict[str, str] | None = None, client: httpx.AsyncClient | None = None):
+    name = "nse_rss"
+    source_label = "NSE"
+
+    def __init__(self, feeds: dict[str, str] | None = None, client: httpx.AsyncClient | None = None,
+                 name: str | None = None, source_label: str | None = None):
+        if name:
+            self.name = name
+        if source_label:
+            self.source_label = source_label
         super().__init__()
         self.feeds = feeds or NSE_FEEDS
         self._client = client
@@ -125,7 +136,7 @@ class NseRssProvider(NewsProvider):
                 try:
                     r = await client.get(url)
                     r.raise_for_status()
-                    items, dropped = parse_rss(r.text, self.name)
+                    items, dropped = parse_rss(r.text, self.name, self.source_label)
                     self.health.dropped_no_timestamp += dropped
                     out.extend(i for i in items if since is None or i.published_at > since - timedelta(minutes=5))
                 except Exception as e:

@@ -15,13 +15,14 @@ router = APIRouter()
 async def ws(websocket: WebSocket):
     await websocket.accept()
     c = websocket.app.state.container
-    q = c.bus.subscribe()
+    q = c.bus.subscribe(c.ws_settings.get("client_queue_size", 1000))
     try:
         await websocket.send_text(json.dumps({"topic": "hello", "data": {"engine": c.engine.status()}}, default=str))
         while True:
             get = asyncio.create_task(q.get())
             recv = asyncio.create_task(websocket.receive_text())
-            done, pending = await asyncio.wait({get, recv}, timeout=25, return_when=asyncio.FIRST_COMPLETED)
+            done, pending = await asyncio.wait({get, recv}, timeout=c.ws_settings.get("heartbeat_seconds", 25),
+                                               return_when=asyncio.FIRST_COMPLETED)
             for p in pending:
                 p.cancel()
             if not done:

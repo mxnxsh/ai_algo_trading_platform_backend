@@ -113,9 +113,12 @@ class Strategy(TimestampMixin, Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
+    strategy_type: Mapped[str] = mapped_column(String(32), nullable=False, default="VWAP_PULLBACK")
     description: Mapped[str | None] = mapped_column(Text)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     experimental: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)  # active strategy_configs version
+    validation_rules: Mapped[dict | None] = mapped_column(JSON)
     configs: Mapped[list["StrategyConfig"]] = relationship(back_populates="strategy", cascade="all, delete-orphan")
 
 
@@ -134,9 +137,15 @@ class StrategyConfig(Base):
 
 
 class TradingConfigVersion(Base):
+    """Resolved runtime configuration snapshot. Sessions, signals, positions, trades and agent runs
+    reference `version`, so every trade keeps the exact configuration it was generated with."""
+
     __tablename__ = "trading_configs"
+    __table_args__ = (UniqueConstraint("config_hash", name="uq_trading_config_hash"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     version: Mapped[int] = mapped_column(Integer, unique=True, nullable=False)
+    config_hash: Mapped[str | None] = mapped_column(String(64))
+    sources: Mapped[dict | None] = mapped_column(JSON)  # {"risk/default": 3, "strategy/VWAP_PULLBACK": 2, ...}
     config: Mapped[dict] = mapped_column(JSON, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     change_note: Mapped[str | None] = mapped_column(String(512))
@@ -209,6 +218,7 @@ class AgentRun(Base):
     data_source: Mapped[str] = mapped_column(String(16), nullable=False)
     session_id: Mapped[int | None] = mapped_column(ForeignKey("paper_trading_sessions.id"))
     status: Mapped[str] = mapped_column(String(16), nullable=False)  # RUNNING, COMPLETED, FAILED, ABANDONED
+    config_snapshot_version: Mapped[int | None] = mapped_column(Integer)
     decision: Mapped[str | None] = mapped_column(String(8))
     started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -292,6 +302,7 @@ class TradingSignal(Base):
     decision_run_id: Mapped[str | None] = mapped_column(String(36))
     rejection_reasons: Mapped[list | None] = mapped_column(JSON)
     data_source: Mapped[str] = mapped_column(String(16), nullable=False)
+    config_snapshot_version: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -367,6 +378,7 @@ class Position(TimestampMixin, Base):
     strategy_code: Mapped[str] = mapped_column(String(32), nullable=False)
     strategy_version: Mapped[int] = mapped_column(Integer, nullable=False)
     data_source: Mapped[str] = mapped_column(String(16), nullable=False)
+    config_snapshot_version: Mapped[int | None] = mapped_column(Integer)
 
 
 class Trade(Base):
@@ -397,6 +409,7 @@ class Trade(Base):
     strategy_version: Mapped[int] = mapped_column(Integer, nullable=False)
     market_regime: Mapped[str | None] = mapped_column(String(24))
     data_source: Mapped[str] = mapped_column(String(16), nullable=False)
+    config_snapshot_version: Mapped[int | None] = mapped_column(Integer, index=True)
     explanation: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
 
@@ -447,6 +460,7 @@ class Backtest(Base):
     start_date: Mapped[date | None] = mapped_column(Date)
     end_date: Mapped[date | None] = mapped_column(Date)
     data_source: Mapped[str] = mapped_column(String(16), nullable=False)
+    config_snapshot: Mapped[dict | None] = mapped_column(JSON)
     metrics: Mapped[dict | None] = mapped_column(JSON)
     equity_curve: Mapped[list | None] = mapped_column(JSON)
     error: Mapped[str | None] = mapped_column(Text)
@@ -500,4 +514,132 @@ class ExecutionLog(Base):
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"))
     symbol: Mapped[str | None] = mapped_column(String(32))
     message: Mapped[str] = mapped_column(String(1024), nullable=False)
+    detail: Mapped[dict | None] = mapped_column(JSON)
+
+
+# ================================================================ configuration management
+class ConfigEntityMixin:
+    """Common columns for every configuration entity: unique id + name, current value, validation
+    rules (JSON schema + hard limits), version, enabled flag and timestamps."""
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    description: Mapped[str | None] = mapped_column(String(512))
+    value: Mapped[dict] = mapped_column(JSON, nullable=False)
+    validation_rules: Mapped[dict | None] = mapped_column(JSON)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class StatusMixin:
+    """Connection/test status for providers and models."""
+
+    last_test_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_test_ok: Mapped[bool | None] = mapped_column(Boolean)
+    last_latency_ms: Mapped[float | None] = mapped_column(Float)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_error: Mapped[str | None] = mapped_column(String(1024))
+
+
+class SystemConfig(ConfigEntityMixin, Base):
+    __tablename__ = "system_configs"
+    credentials_encrypted: Mapped[str | None] = mapped_column(Text)
+
+
+class TradingModeConfig(ConfigEntityMixin, Base):
+    __tablename__ = "trading_mode_configs"
+
+
+class RiskConfig(ConfigEntityMixin, Base):
+    __tablename__ = "risk_configs"
+
+
+class AIProvider(ConfigEntityMixin, StatusMixin, Base):
+    __tablename__ = "ai_providers"
+    provider_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    credentials_encrypted: Mapped[str | None] = mapped_column(Text)
+
+
+class AIModel(ConfigEntityMixin, StatusMixin, Base):
+    __tablename__ = "ai_models"
+    provider_id: Mapped[int] = mapped_column(ForeignKey("ai_providers.id"), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # chat | sentiment
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
+class AIUsageLog(Base):
+    __tablename__ = "ai_usage_logs"
+    __table_args__ = (Index("ix_ai_usage_ts", "ts"), Index("ix_ai_usage_model", "model_id", "ts"))
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    model_id: Mapped[int | None] = mapped_column(ForeignKey("ai_models.id", ondelete="SET NULL"))
+    model_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    agent: Mapped[str | None] = mapped_column(String(32))
+    purpose: Mapped[str] = mapped_column(String(32), nullable=False)
+    success: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    latency_ms: Mapped[float | None] = mapped_column(Float)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer)
+    attempt: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    fallback_from: Mapped[str | None] = mapped_column(String(64))
+    error: Mapped[str | None] = mapped_column(String(1024))
+
+
+class AgentConfig(ConfigEntityMixin, Base):
+    __tablename__ = "agent_configs"
+
+
+class MarketDataProviderConfig(ConfigEntityMixin, StatusMixin, Base):
+    __tablename__ = "market_data_providers"
+    provider_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    credentials_encrypted: Mapped[str | None] = mapped_column(Text)
+
+
+class NewsProviderConfig(ConfigEntityMixin, StatusMixin, Base):
+    __tablename__ = "news_providers"
+    provider_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    credentials_encrypted: Mapped[str | None] = mapped_column(Text)
+
+
+class TradingUniverse(ConfigEntityMixin, Base):
+    __tablename__ = "trading_universe"
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # index | custom
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    eligibility: Mapped[dict | None] = mapped_column(JSON)
+    validated_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class ConfigurationVersion(Base):
+    __tablename__ = "configuration_versions"
+    __table_args__ = (UniqueConstraint("domain", "name", "version", name="uq_config_version"),
+                      Index("ix_config_version_domain", "domain", "name"))
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    domain: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    value: Mapped[dict] = mapped_column(JSON, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    change_note: Mapped[str | None] = mapped_column(String(512))
+    impact: Mapped[list | None] = mapped_column(JSON)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+
+
+class ConfigurationAuditLog(Base):
+    __tablename__ = "configuration_audit_logs"
+    __table_args__ = (Index("ix_config_audit_ts", "ts"), Index("ix_config_audit_domain", "domain", "name"))
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    client_ip: Mapped[str | None] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(40), nullable=False)
+    domain: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[str | None] = mapped_column(String(64))
+    from_version: Mapped[int | None] = mapped_column(Integer)
+    to_version: Mapped[int | None] = mapped_column(Integer)
+    outcome: Mapped[str] = mapped_column(String(24), nullable=False)
+    note: Mapped[str | None] = mapped_column(String(512))
     detail: Mapped[dict | None] = mapped_column(JSON)

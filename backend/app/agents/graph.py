@@ -34,13 +34,29 @@ from app.agents.volatility_agent import analyze_volatility
 
 
 def build_trade_graph(ctx: AgentContext, *, timeout: float = 5.0, news_timeout: float = 8.0, retries: int = 2,
-                      inline: bool = False, checkpointer: Any = None):
-    """Compile the decision graph. `inline=True` runs agents synchronously (backtests)."""
+                      inline: bool = False, checkpointer: Any = None,
+                      agent_runtime: dict[str, tuple[float, int]] | None = None,
+                      disabled_agents: set[str] | None = None):
+    """Compile the decision graph. `inline=True` runs agents synchronously (backtests).
 
-    async def _node(state, key, fn, failure, t=timeout):
+    `agent_runtime` maps agent name -> (timeout_seconds, max_retries) from agent_configs.
+    `disabled_agents` contains optional agents switched off in configuration; they produce a
+    SKIPPED output and the decision engine lists them as skipped checks.
+    """
+    runtime = dict(agent_runtime or {})
+    runtime.setdefault("news", (news_timeout, retries))
+    # risk, decision, monitoring and the technical signal source can never be skipped
+    disabled = set(disabled_agents or ()) - {"risk", "decision", "monitoring", "technical"}
+
+    async def _node(state, key, fn, failure, t=None):
         req: EvaluationRequest = state["request"]
         started = now_utc()
-        out = await run_agent(key, fn, failure, timeout=t, retries=retries, inline=inline)
+        tmo, rts = runtime.get(key, (t or timeout, retries))
+        if key in disabled:
+            out = failure(AgentStatus.SKIPPED, "disabled by configuration")
+            out.attempts = 0
+        else:
+            out = await run_agent(key, fn, failure, timeout=tmo, retries=rts, inline=inline)
         ctx.audit(req.run_id, out, started, now_utc())
         return out
 
@@ -67,8 +83,7 @@ def build_trade_graph(ctx: AgentContext, *, timeout: float = 5.0, news_timeout: 
         out = await _node(state, "news", lambda: analyze_news(req, ctx),
                           lambda s, e: NewsIntelligenceOutput(stock_symbol=req.symbol, status=s, error=e,
                                                               recommendation="REJECT",
-                                                              rejection_reasons=["AGENT_FAILED"]),
-                          t=news_timeout)
+                                                              rejection_reasons=["AGENT_FAILED"]))
         return {"news": out, "trace": ["news"]}
 
     async def volatility(state: TradeGraphState):
@@ -115,8 +130,7 @@ def build_trade_graph(ctx: AgentContext, *, timeout: float = 5.0, news_timeout: 
                           lambda s, e: FinalDecisionOutput(status=s, error=e, decision=Decision.REJECT,
                                                            failed_checks=["decision_engine_failed"],
                                                            rejection_reasons=["AGENT_FAILED"],
-                                                           reasoning_summary=f"decision engine failed: {e}"),
-                          t=timeout)
+                                                           reasoning_summary=f"decision engine failed: {e}"))
         # A failed decision engine is always a rejection
         if not out.ok:
             out.decision = Decision.REJECT
@@ -139,6 +153,8 @@ def build_trade_graph(ctx: AgentContext, *, timeout: float = 5.0, news_timeout: 
 
     def after_market(state):
         m: MarketAnalysisOutput = state["market"]
+        if "market" in disabled:
+            return ["technical", "news", "volatility"]
         if state["request"].variant != "A" and (not m.ok or not m.trading_allowed):
             return ["aggregate"]
         return ["technical", "news", "volatility"]

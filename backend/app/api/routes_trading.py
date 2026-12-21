@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import container
 from app.core.clock import IST, as_db, from_db, to_ist
-from app.core.security import require_admin
+from app.core.security import require_operator
 from app.database.models import (
     AgentDecision,
     AgentRun,
@@ -144,7 +144,7 @@ def news_health(c=Depends(container)):
 
 
 @router.post("/news/poll")
-async def news_poll(c=Depends(container), actor=Depends(require_admin)):
+async def news_poll(c=Depends(container), actor=Depends(require_operator)):
     n = await c.news.poll_once()
     return {"ingested": n, "health": c.news.health()}
 
@@ -178,6 +178,7 @@ def _trade_dict(t: Trade) -> dict:
             "gross_pnl": t.gross_pnl, "charges": t.charges, "net_pnl": t.net_pnl, "r_multiple": t.r_multiple,
             "planned_rr": t.planned_rr, "exit_reason": t.exit_reason, "holding_minutes": round(t.holding_seconds / 60, 1),
             "strategy": f"{t.strategy_code} v{t.strategy_version}", "market_regime": t.market_regime,
+            "config_snapshot": t.config_snapshot_version,
             "data_source": t.data_source, "decision_run_id": t.decision_run_id}
 
 
@@ -256,3 +257,49 @@ def risk(c=Depends(container), db: Session = Depends(get_db)):
         "events": [{"id": e.id, "ts": _iso(e.ts), "type": e.event_type, "severity": e.severity, "symbol": e.symbol,
                     "detail": e.detail} for e in events],
     }
+
+
+@router.get("/agents/management")
+def agents_management(db: Session = Depends(get_db), c=Depends(container)):
+    """Configuration + runtime statistics for every agent (AI Agent Management page)."""
+    from app.database.models import AIUsageLog
+
+    since = as_db(datetime.now(IST) - timedelta(days=1))
+    cfgs = {a["name"]: a for a in c.config.list("agent")}
+    out = []
+    for name, label in AGENTS:
+        last = db.scalar(select(AgentDecision).where(AgentDecision.agent_name == name).order_by(AgentDecision.id.desc()).limit(1))
+        stats = db.execute(select(func.count(AgentDecision.id), func.avg(AgentDecision.duration_ms),
+                                  func.max(AgentDecision.duration_ms))
+                           .where(AgentDecision.agent_name == name, AgentDecision.started_at >= since)).one()
+        errs = db.scalars(select(AgentDecision).where(AgentDecision.agent_name == name,
+                                                      AgentDecision.status.in_(["FAILED", "TIMEOUT"]))
+                          .order_by(AgentDecision.id.desc()).limit(5)).all()
+        tok = db.execute(select(func.coalesce(func.sum(AIUsageLog.prompt_tokens), 0),
+                                func.coalesce(func.sum(AIUsageLog.completion_tokens), 0), func.count(AIUsageLog.id))
+                         .where(AIUsageLog.agent == name, AIUsageLog.ts >= since)).one()
+        engine_cfg = (c.engine.resolved.agents.get(name) if c.engine.resolved else None)
+        out.append({**cfgs.get(name, {"name": name}), "label": label,
+                    "status": "DISABLED" if not cfgs.get(name, {}).get("value", {}).get("enabled", True)
+                    else (last.status if last else "IDLE"),
+                    "last_execution": _iso(last.finished_at) if last else None,
+                    "last_duration_ms": last.duration_ms if last else None,
+                    "runs_24h": int(stats[0] or 0), "avg_duration_ms_24h": round(float(stats[1]), 1) if stats[1] else None,
+                    "max_duration_ms_24h": stats[2],
+                    "recent_errors": [{"ts": _iso(e.started_at), "status": e.status, "error": e.error} for e in errs],
+                    "tokens_24h": {"prompt": int(tok[0]), "completion": int(tok[1]), "calls": int(tok[2])},
+                    "running_session_settings": engine_cfg})
+    return out
+
+
+@router.get("/agents/{name}/history")
+def agent_history(name: str, limit: int = Query(50, le=500), db: Session = Depends(get_db)):
+    rows = db.scalars(select(AgentDecision).where(AgentDecision.agent_name == name)
+                      .order_by(AgentDecision.id.desc()).limit(limit)).all()
+    runs = {r.id: r for r in db.scalars(select(AgentRun).where(AgentRun.id.in_([x.run_id for x in rows])))}
+    return [{"run_id": d.run_id, "symbol": runs[d.run_id].symbol if d.run_id in runs else None,
+             "final_decision": runs[d.run_id].decision if d.run_id in runs else None,
+             "config_snapshot": runs[d.run_id].config_snapshot_version if d.run_id in runs else None,
+             "status": d.status, "recommendation": d.recommendation, "confidence": d.confidence,
+             "duration_ms": d.duration_ms, "attempts": d.attempts, "error": d.error, "ts": _iso(d.started_at),
+             "summary": _summary(name, d.output)} for d in rows]

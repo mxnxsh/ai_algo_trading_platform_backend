@@ -38,6 +38,10 @@ class NewsService:
         self.poll_seconds = poll_seconds
         self.summary_impact_threshold = summary_impact_threshold
         self.mapper: SymbolMapper | None = None
+        # provider name -> {"role": primary|fallback|supplementary, "poll_seconds": int}
+        self.meta: dict[str, dict] = {}
+        self._next_due: dict[str, float] = {}
+        self.on_status = None  # callback(provider_name, ok, error) -> persists provider status
         self._stock_ids: dict[str, int] = {}
         self._task: asyncio.Task | None = None
         self.stats = {"ingested": 0, "duplicates": 0, "unmapped": 0, "polls": 0}
@@ -102,26 +106,70 @@ class NewsService:
                                               "url": a.url})
         return new
 
-    async def poll_once(self) -> int:
+    def set_providers(self, providers: list[NewsProvider], meta: dict[str, dict]) -> None:
+        """Hot-reload the provider set from news_providers configuration."""
+        old = {p.name: p.health for p in self.providers}
+        for p in providers:
+            if p.name in old:
+                p.health = old[p.name]
+        self.providers, self.meta = providers, meta
+        self._next_due = {k: v for k, v in self._next_due.items() if k in meta}
+
+    def _role(self, p: NewsProvider) -> str:
+        return self.meta.get(p.name, {}).get("role", "supplementary")
+
+    def _healthy(self, p: NewsProvider, now: datetime) -> bool:
+        poll = self.meta.get(p.name, {}).get("poll_seconds", self.poll_seconds)
+        window = timedelta(seconds=max(180, 3 * poll))
+        return bool(p.health.last_success and now - p.health.last_success <= window and not p.health.last_error)
+
+    async def _poll(self, p: NewsProvider) -> int:
+        since = p.health.last_success - timedelta(hours=1) if p.health.last_success else None
+        try:
+            items = await p.fetch(since)
+            n = await self.ingest(items)
+            if self.on_status:
+                self.on_status(p.name, True, None)
+            return n
+        except Exception as e:
+            p.health.last_error = f"{type(e).__name__}: {e}"[:300]
+            log.warning("news provider %s failed: %s", p.name, p.health.last_error)
+            if self.on_status:
+                self.on_status(p.name, False, p.health.last_error)
+            return 0
+
+    async def poll_once(self, force: bool = True) -> int:
+        """Poll due providers. The fallback provider is polled only while the primary is failing."""
+        import time as _t
+
         total = 0
         self.stats["polls"] += 1
+        now_m = _t.monotonic()
+        now = datetime.now(UTC)
+        primary = [p for p in self.providers if self._role(p) == "primary"]
+        primary_ok = all(self._healthy(p, now) for p in primary) if primary else False
         for p in self.providers:
-            since = p.health.last_success - timedelta(hours=1) if p.health.last_success else None
-            try:
-                items = await p.fetch(since)
-                total += await self.ingest(items)
-            except Exception as e:
-                p.health.last_error = f"{type(e).__name__}: {e}"[:300]
-                log.warning("news provider %s failed: %s", p.name, p.health.last_error)
+            role = self._role(p)
+            if role == "fallback" and primary_ok:
+                continue
+            if not force and self._next_due.get(p.name, 0) > now_m:
+                continue
+            self._next_due[p.name] = now_m + self.meta.get(p.name, {}).get("poll_seconds", self.poll_seconds)
+            total += await self._poll(p)
+        if primary and not any(self._healthy(p, datetime.now(UTC)) for p in primary):
+            for p in self.providers:
+                if self._role(p) == "fallback" and (force or self._next_due.get(p.name, 0) <= now_m):
+                    self._next_due[p.name] = now_m + self.meta.get(p.name, {}).get("poll_seconds", self.poll_seconds)
+                    total += await self._poll(p)
         return total
 
     async def run(self) -> None:
         while True:
             try:
-                await self.poll_once()
+                await self.poll_once(force=False)
             except Exception:  # pragma: no cover
                 log.exception("news poll loop error")
-            await asyncio.sleep(self.poll_seconds)
+            await asyncio.sleep(5)
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -140,16 +188,19 @@ class NewsService:
         now = now or datetime.now(UTC)
         if not self.providers:
             return "UNAVAILABLE"
-        window = timedelta(seconds=max(180, 3 * self.poll_seconds))
-        healthy = [p for p in self.providers if p.health.last_success and now - p.health.last_success <= window]
+        healthy = [p for p in self.providers if self._healthy(p, now)]
         if not healthy:
             return "UNAVAILABLE"
-        return "AVAILABLE" if len(healthy) == len(self.providers) else "DEGRADED"
+        core = [p for p in self.providers if self._role(p) != "fallback"]
+        if all(p in healthy for p in core):
+            return "AVAILABLE"
+        return "DEGRADED"
 
     def health(self) -> dict:
         return {"status": self.provider_status(), "sentiment_model": self.sentiment.model_name,
                 "finbert_error": self.sentiment.finbert_error, "llm": getattr(self.llm, "name", "none"),
-                "providers": [p.health.to_dict() for p in self.providers], "stats": self.stats}
+                "providers": [{**p.health.to_dict(), **self.meta.get(p.name, {})} for p in self.providers],
+                "stats": self.stats}
 
     def query(self, symbol: str, as_of: datetime, lookback_hours: int, status_override: str | None = None) -> NewsQueryResult:
         status = status_override or self.provider_status()

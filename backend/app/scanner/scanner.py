@@ -34,14 +34,14 @@ def snapshot_row(symbol: str, feats: pd.DataFrame | None, strategy: Strategy, qu
         ltp=quote.ltp if quote else _f(r["close"]),
         day_change_pct=_f((float(r["close"]) / float(day_rows["open"].iloc[0]) - 1) * 100, 3) if len(day_rows) else None,
         volume=int(day_rows["volume"].sum()) if len(day_rows) else 0,
-        vwap=_f(r["vwap"]), ema9=_f(r["ema9"]), ema21=_f(r["ema21"]), rsi=_f(r["rsi14"]), atr=_f(r["atr14"], 3),
+        vwap=_f(r["vwap"]), ema_fast=_f(r["ema_fast"]), ema_slow=_f(r["ema_slow"]), rsi=_f(r["rsi"]), atr=_f(r["atr"], 3),
         atr_pct=_f(r["atr_pct"], 3), rel_volume=_f(r["rel_volume"]),
         spread_pct=_f(quote.spread_pct, 4) if quote and quote.spread_pct is not None else None,
         bid=quote.bid if quote else None, ask=quote.ask if quote else None,
         trend_5m=str(r.get("trend_5m", "NONE")),
-        trend=("BULLISH" if r["ema9"] > r["ema21"] and r["close"] > r["vwap"] else
-               "BEARISH" if r["ema9"] < r["ema21"] and r["close"] < r["vwap"] else "SIDEWAYS")
-        if not pd.isna(r["ema21"]) and not pd.isna(r["vwap"]) else "UNKNOWN",
+        trend=("BULLISH" if r["ema_fast"] > r["ema_slow"] and r["close"] > r["vwap"] else
+               "BEARISH" if r["ema_fast"] < r["ema_slow"] and r["close"] < r["vwap"] else "SIDEWAYS")
+        if not pd.isna(r["ema_slow"]) and not pd.isna(r["vwap"]) else "UNKNOWN",
         signal=ev.side or "NONE",
         failed_conditions=ev.failed[:6],
     )

@@ -38,6 +38,7 @@ from app.strategies.registry import build_strategy
 class BacktestConfig(BaseModel):
     name: str = "backtest"
     strategy_code: str = "VWAP_PULLBACK"
+    strategy_type: str | None = None          # defaults to strategy_code for built-in strategies
     strategy_params: dict | None = None
     strategy_version: int = 1
     symbols: list[str]
@@ -135,7 +136,8 @@ async def run_backtest(cfg: BacktestConfig, frames: dict[str, pd.DataFrame], new
     tc = cfg.trading_config.model_copy(deep=True)
     tc.agents.news_unavailable_policy = cfg.news_unavailable_policy
     tc.risk.virtual_capital = cfg.initial_capital
-    strat = build_strategy(cfg.strategy_code, cfg.strategy_params, cfg.strategy_version)
+    strat = build_strategy(cfg.strategy_type or cfg.strategy_code, cfg.strategy_params, cfg.strategy_version,
+                           code=cfg.strategy_code)
     syms = [s for s in cfg.symbols if s in frames and s != cfg.index_symbol and not frames[s].empty]
     if not syms:
         raise ValueError("no data for requested symbols")
@@ -185,11 +187,11 @@ async def run_backtest(cfg: BacktestConfig, frames: dict[str, pd.DataFrame], new
     if cfg.news_mode == "none" and cfg.variant in ("C", "D"):
         notes.append(f"news data not available in backtest; news filter applied policy '{cfg.news_unavailable_policy}'")
 
-    graph = build_trade_graph(ctx, inline=True)
+    graph = build_trade_graph(ctx, inline=True, disabled_agents=set(tc.agents.disabled_agents))
     sq_off = tc.session.square_off_at
     timeline = sorted(set().union(*[set(f.index) for f in feats.values()]))
     pos_of = {s: {ts: i for i, ts in enumerate(feats[s].index)} for s in syms}
-    arr = {s: feats[s][["open", "high", "low", "close", "volume", "atr14"]].to_numpy(dtype=float) for s in syms}
+    arr = {s: feats[s][["open", "high", "low", "close", "volume", "atr"]].to_numpy(dtype=float) for s in syms}
     trades: list[dict] = []
     trade_rows: list[TradeRow] = []
     daily_equity: list[tuple[date, float]] = []

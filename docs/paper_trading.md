@@ -9,8 +9,8 @@
 | `synthetic_replay` | two generated sessions, replayed bar by bar | simulated | no |
 | `csv_replay` | your CSV files from `CSV_REPLAY_PATH` | simulated | no |
 
-Controls (dashboard → Paper Trading Control, or API with `X-Admin-Token`):
-`POST /api/engine/start {mode, confirm:true}`, `/stop {flatten, confirm}`, `/pause`, `/resume`,
+Controls (dashboard → Paper Trading, or API with `X-Admin-Token`):
+`POST /api/engine/start {provider, confirm:true}`, `/stop {flatten, confirm}`, `/pause`, `/resume`,
 `/kill-switch {active, flatten, confirm}`.
 
 PAUSED stops new entries; stops, targets and monitoring keep working. Stop squares off by default.
@@ -31,12 +31,13 @@ agent runs ABANDONED.
 
 ## Starting the 60-day validation
 
-1. Configure Dhan: `DHAN_CLIENT_ID`, `DHAN_ACCESS_TOKEN` (and an active Data API subscription).
-2. `python scripts/sync_dhan_instruments.py` to map watchlist symbols to Dhan security IDs.
-3. Configure a real news provider (`NEWS_PROVIDERS=nse_rss` and/or `marketaux` with a token).
-4. Load the official NSE holiday list for every year the program will span into
-   `data/calendar/nse_holidays.csv`. The 2026 list is included; **2027 must be added when NSE
+1. Provider Management → `dhan`: enter client id and access token (stored encrypted), Test connection,
+   set role **primary**, then **Sync instrument master**. A Dhan Data API subscription is required.
+2. Provider Management → enable a real news provider (NSE and/or BSE announcements, Marketaux).
+3. System Settings → Market calendar: add the official NSE holiday list for every year the program
+   spans and list the year in confirmed years. 2026 is seeded; **2027 must be added when NSE
    publishes it**, otherwise the engine will not trade in 2027.
+4. Trading Universe: validate the active universe (symbols that fail eligibility are excluded at start).
 5. Set `ADMIN_API_TOKEN`, start the stack, start the engine in `dhan` mode during market hours.
 6. Open **60-Day Validation**. All critical readiness checks must be green (paper-only mode, DB,
    calendar, engine running on Dhan data, fresh feed, mapped symbols, real news provider available,

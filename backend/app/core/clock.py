@@ -114,11 +114,24 @@ class MarketCalendar:
                         special[d] = (time.fromisoformat(row["open_time"]), time.fromisoformat(row["close_time"]))
         return cls(holidays, special, years)
 
+    def load_config(self, value: dict) -> None:
+        """Replace contents in place from the `market_calendar` system configuration."""
+        holidays: dict[date, str] = {}
+        special: dict[date, tuple[time, time]] = {}
+        for h in value.get("holidays", []):
+            d = date.fromisoformat(str(h["date"]))
+            if h.get("kind") == "special_session":
+                special[d] = (time.fromisoformat(str(h["open_time"])), time.fromisoformat(str(h["close_time"])))
+            else:
+                holidays[d] = h.get("description", "")
+        self.holidays, self.special = holidays, special
+        self.years = set(int(y) for y in value.get("confirmed_years", []))
+
     def ensure_loaded(self, d: date) -> None:
         if d.year not in self.years:
             raise CalendarNotLoadedError(
-                f"NSE holiday calendar for {d.year} is not loaded. Add the official list to "
-                f"data/calendar/nse_holidays.csv before trading on {d}."
+                f"NSE holiday calendar for {d.year} is not confirmed. Add the official list in "
+                f"System Settings > Market calendar before trading on {d}."
             )
 
     def is_loaded(self, d: date) -> bool:

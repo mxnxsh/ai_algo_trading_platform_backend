@@ -46,14 +46,28 @@ Legend: [x] done and tested here, [~] implemented but not verifiable in this env
 - [x] Engine start/stop/pause/resume, kill switch, EOD square-off, persistence, restart recovery
 
 ## Phase 8 – React dashboard
-- [x] 11 pages, WebSocket updates, admin token, confirmations, CSV export, JavaScript only
+- [x] 14 navigation sections, WebSocket updates, admin token, confirmations, CSV export, JavaScript only
 
 ## Phase 9 – 60-day validation
 - [x] Readiness checks, program lifecycle, daily/milestone/final reports, agent analytics
 - [ ] Actual 60-day run (requires Dhan credentials and calendar time)
 
+## Phase 11 – Dynamic control center and configuration management
+- [x] Config tables (system, trading modes, risk, AI providers/models, agents, strategies, market data/news providers, universe) + versions + audit log; migration 0002
+- [x] ConfigService pipeline: schema validation, hard limits, dependency checks, confirmation for high-impact changes, optimistic concurrency, rollback, audit of rejected attempts
+- [x] Roles (admin / operator / viewer); credentials encrypted (Fernet), never returned
+- [x] Runtime config resolved from MySQL and frozen per session; snapshot version on signals, agent runs, positions, trades; explicit safe transition while paused
+- [x] Trading Mode Control Center: paper controls, settings, portfolio reset, history; live activation request evaluated, logged, always denied
+- [x] AI model router: default/fallback, timeouts, retries, connectivity test, usage/latency/token/error log
+- [x] Agent management with mandatory/required-agent rules; disabled optional agents shown as skipped checks; confidence thresholds only tighten
+- [x] Strategy management: three types (VWAP pullback, ORB, EMA trend), configurable periods/conditions/stops/targets/window, instances from templates, one active
+- [x] Providers: Dhan, CSV replay, mock, synthetic; NSE, BSE, Marketaux, licensed RSS, mock news; roles, tests, Dhan instrument sync
+- [x] Trading universe: Nifty 50 / Next 50 from official lists, custom lists, filters, eligibility validation enforced at session start
+- [x] System settings: calendar per confirmed year, session, freshness, WebSocket, logging, agent execution, webhook notifications, health
+- [~] Provider and model connectivity against real Dhan / OpenAI / Ollama (no credentials here; tested with mocked HTTP)
+
 ## Phase 10 – Testing, deployment, docs
-- [x] 125 backend tests, 10 frontend tests, production frontend build
+- [x] Backend pytest suite, frontend Vitest suite, Chrome end-to-end script (`frontend/e2e`), production frontend build
 - [x] Dockerfiles, compose (config validated), nginx, GitHub Actions
 - [~] Docker images built and stack started (Docker daemon not running here)
 - [x] Documentation set

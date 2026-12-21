@@ -17,8 +17,8 @@ class EventBus:
         self._max_queue = max_queue
         self.recent: list[dict] = []
 
-    def subscribe(self) -> asyncio.Queue:
-        q: asyncio.Queue = asyncio.Queue(maxsize=self._max_queue)
+    def subscribe(self, max_queue: int | None = None) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=max_queue or self._max_queue)
         self._subs.add(q)
         return q
 
